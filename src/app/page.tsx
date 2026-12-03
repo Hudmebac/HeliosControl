@@ -16,6 +16,29 @@ export default function HomePage() {
   const { dataSource, isCommandCentre } = useDataSource();
   const canReadLocally = isCommandCentre || hasCommandCentreAddress(dataSource);
   const [isClient, setIsClient] = useState(false);
+  // A permanent spinner is the one thing this page must never do: if the
+  // scripts fail or hydration stalls, say so instead of spinning forever.
+  const [isSlowStart, setIsSlowStart] = useState(false);
+  const [runtimeError, setRuntimeError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const timer = setTimeout(() => setIsSlowStart(true), 6000);
+
+    // Only a script that failed to load justifies replacing the page: a
+    // background fetch failing is handled by the dashboard itself.
+    const onError = (event: Event) => {
+      const target = event.target as HTMLElement | null;
+      if (target?.tagName !== "SCRIPT") return;
+      setRuntimeError("A script from this build failed to load, so the page could not start.");
+    };
+
+    // Resource errors do not bubble, so listen in the capture phase.
+    window.addEventListener("error", onError, true);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener("error", onError, true);
+    };
+  }, []);
 
   useEffect(() => {
     setIsClient(true);
@@ -45,11 +68,48 @@ export default function HomePage() {
   };
 
 
+  if (runtimeError) {
+    return (
+      <div className="mx-auto max-w-xl py-10">
+        <Alert variant="destructive">
+          <AlertCircle className="h-4 w-4" />
+          <AlertTitle>Helios Control could not start</AlertTitle>
+          <AlertDescription>
+            {runtimeError}
+            <span className="mt-2 block text-xs opacity-80">
+              This usually means a script from an older version of the app failed to load. A reload
+              normally fixes it; if it persists, the deploy and the page are out of step.
+            </span>
+          </AlertDescription>
+        </Alert>
+        <Button className="mt-4" onClick={() => window.location.reload()}>
+          Reload
+        </Button>
+      </div>
+    );
+  }
+
   if (isApiKeyHookLoading || !isClient) {
     return (
-      <div className="flex flex-col items-center justify-center min-h-[calc(100vh-10rem)]">
+      <div className="flex flex-col items-center justify-center min-h-[calc(100vh-10rem)] text-center">
         <Loader2 className="h-12 w-12 animate-spin text-primary mb-4" />
         <p className="text-lg text-muted-foreground">Loading Dashboard...</p>
+        {isSlowStart && (
+          <div className="mt-4 max-w-md space-y-3 px-4">
+            <p className="text-sm text-muted-foreground">
+              This is taking longer than usual. If it stays here, a script probably failed to load —
+              reload the page, and check the browser console for a 404 on <code>/_next/static</code>.
+            </p>
+            <Button variant="outline" onClick={() => window.location.reload()}>
+              Reload
+            </Button>
+          </div>
+        )}
+        <noscript>
+          <p className="mt-4 max-w-md px-4 text-sm text-destructive">
+            Helios Control needs JavaScript. Enable it, or open the app in a browser that has it.
+          </p>
+        </noscript>
       </div>
     );
   }
