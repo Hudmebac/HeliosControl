@@ -79,7 +79,7 @@ export default function HomePage() {
               </p>
             </Link>
             
-            <Link href="/battery-options" className="flex flex-col items-center justify-center rounded-lg border p-6 shadow-sm transition-colors hover:bg-muted/50 cursor-pointer h-48" style={{ borderColor: '#0ea5e9' }}>
+            <Link href="/battery-options" className="flex flex-col items-center justify-center rounded-lg border p-6 shadow-sm transition-colors hover:bg-muted/50 cursor-pointer h-48" style={{ borderColor: '#ff8c00' }}>
               <BatteryMedium className="h-8 w-8 text-primary mb-3" />
               <h3 className="text-lg font-semibold">Battery Options</h3>
               <p className="text-sm text-muted-foreground text-center">
