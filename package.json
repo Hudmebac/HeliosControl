@@ -10,7 +10,7 @@
     "start": "next start",
     "lint": "next lint",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/command-centre.test.mjs tests/api-usage.test.mjs tests/api-usage-client.test.mjs tools/command-centre-server/energy-server.test.mjs"
+    "test": "node --test tests/tariff.test.mjs tests/command-centre.test.mjs tests/api-usage.test.mjs tests/api-usage-client.test.mjs tools/command-centre-server/energy-server.test.mjs"
   },
   "dependencies": {
     "@genkit-ai/googleai": "^1.8.0",
