@@ -24,6 +24,8 @@ import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip as RechartsTooltip,
 import { useTheme } from "next-themes";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { EnergyFlowSummaryCard } from "@/components/history/EnergyFlowSummaryCard";
+import { getLocalHistory, type HistorySample } from "@/lib/command-centre";
+import { getDataSourceSnapshot } from "@/hooks/use-data-source";
 
 
 const formatDateForDisplay = (date: Date | undefined): string => {
@@ -93,6 +95,27 @@ export default function EnergyHistoryPage() {
 
   const [flowData, setFlowData] = useState<ProcessedEnergyFlowDataPoint[]>([]);
   const [isLoadingData, setIsLoadingData] = useState(false);
+  // Readings the PC has kept, used when the cloud API cannot be spent.
+  const [localHistory, setLocalHistory] = useState<{ samples: HistorySample[]; mock?: boolean } | null>(null);
+  const [hasLocalService, setHasLocalService] = useState(false);
+
+  useEffect(() => {
+    setHasLocalService(Boolean(getDataSourceSnapshot().baseUrl.trim()));
+  }, []);
+
+  const fetchLocalHistory = useCallback(async () => {
+    const { baseUrl, token } = getDataSourceSnapshot();
+    if (!baseUrl.trim()) return false;
+    try {
+      const history = await getLocalHistory({ baseUrl, token });
+      setLocalHistory({ samples: history.samples, mock: history.mock });
+      setHasLocalService(true);
+      return history.samples.length > 0;
+    } catch (error) {
+      console.warn("[HistoryPage] Command Centre history unavailable:", error);
+      return false;
+    }
+  }, []);
   const [error, setError] = useState<string | null>(null);
   const [usedFallbackRange, setUsedFallbackRange] = useState<boolean>(false);
 
@@ -182,8 +205,14 @@ export default function EnergyHistoryPage() {
     console.log("[HistoryPage] date1:", date1, "date2:", date2);
 
     if (!apiKey || !inverterSerial) {
-      setError("API key or inverter serial not set. Please check settings.");
-      setFlowData([]);
+      // No cloud key to spend: show what the PC measured instead of an error.
+      if (await fetchLocalHistory()) {
+        setError(null);
+        setFlowData([]);
+      } else {
+        setError("API key or inverter serial not set, and Command Centre has no readings to show.");
+        setFlowData([]);
+      }
       setIsLoadingData(false);
       return;
     }
@@ -281,11 +310,18 @@ export default function EnergyHistoryPage() {
       console.error("Error fetching energy flows:", e);
       setError(e.message || "Failed to fetch energy flow data.");
       setFlowData([]);
-      toast({ variant: "destructive", title: "Fetch Error", description: e.message || "Could not load energy flow data." });
+      if (await fetchLocalHistory()) {
+        toast({
+          title: "Showing local readings",
+          description: "The cloud API could not be used, so here are the readings your PC has kept.",
+        });
+      } else {
+        toast({ variant: "destructive", title: "Fetch Error", description: e.message || "Could not load energy flow data." });
+      }
     } finally {
       setIsLoadingData(false);
     }
-  }, [apiKey, inverterSerial, currentGroupingConfig, date1, date2, selectedFlowTypeIDs, transformData, toast]);
+  }, [apiKey, inverterSerial, currentGroupingConfig, date1, date2, selectedFlowTypeIDs, transformData, toast, fetchLocalHistory]);
 
 
   const filteredFlowDataForDisplay = useMemo(() => {
@@ -459,7 +495,7 @@ export default function EnergyHistoryPage() {
               </Select>
             </div>
             {renderDatePicker()}
-            <Button onClick={fetchData} disabled={isLoadingData || !apiKey || !inverterSerial} className="w-full md:w-auto md:self-end">
+            <Button onClick={fetchData} disabled={isLoadingData || ((!apiKey || !inverterSerial) && !hasLocalService)} className="w-full md:w-auto md:self-end">
               {isLoadingData ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : "Fetch Energy Flows"}
             </Button>
           </div>
@@ -519,11 +555,49 @@ export default function EnergyHistoryPage() {
             <Loader2 className="h-8 w-8 animate-spin text-primary mb-3" /> <p>Loading API Key...</p>
         </div>
       )}
-      {!apiKey && !isLoadingApiKey && (
+      {!apiKey && !isLoadingApiKey && !(localHistory && localHistory.samples.length > 0) && (
         <Alert variant="default"><AlertTriangle className="h-4 w-4" /><AlertTitle>API Key Required</AlertTitle><AlertDescription>Please set your GivEnergy API key in settings.</AlertDescription></Alert>
       )}
       {!inverterSerial && apiKey && !isLoadingApiKey && (
          <Alert variant="default"><AlertTriangle className="h-4 w-4" /><AlertTitle>Inverter Serial Missing</AlertTitle><AlertDescription>Could not determine inverter serial. Check API key permissions.</AlertDescription></Alert>
+      )}
+
+      {localHistory && localHistory.samples.length > 0 && (
+        <Card className="mt-6">
+          <CardHeader>
+            <CardTitle>Local readings (Command Centre)</CardTitle>
+            <CardDescription>
+              {localHistory.mock
+                ? "Command Centre is in mock mode, so these readings are simulated."
+                : "Readings measured on your PC, one a minute for up to a day, newest last. Cloud history is unavailable while the API allowance is spent."}
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="overflow-x-auto">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Time</TableHead>
+                  <TableHead className="text-right">Solar (W)</TableHead>
+                  <TableHead className="text-right">Home (W)</TableHead>
+                  <TableHead className="text-right">Grid (W)</TableHead>
+                  <TableHead className="text-right">Battery</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {localHistory.samples.slice(-30).reverse().map((sample) => (
+                  <TableRow key={sample.at}>
+                    <TableCell>{format(new Date(sample.at), "dd MMM HH:mm")}</TableCell>
+                    <TableCell className="text-right">{Math.round(sample.solarWatts)}</TableCell>
+                    <TableCell className="text-right">{Math.round(sample.homeWatts)}</TableCell>
+                    <TableCell className="text-right">{Math.round(sample.gridWatts)}</TableCell>
+                    <TableCell className="text-right">{sample.batteryPercent.toFixed(0)}%</TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+              <TableCaption>{localHistory.samples.length} readings kept.</TableCaption>
+            </Table>
+          </CardContent>
+        </Card>
       )}
 
       {isLoadingData && (

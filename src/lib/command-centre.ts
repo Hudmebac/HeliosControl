@@ -171,6 +171,33 @@ export async function getLocalPreset(
   return data;
 }
 
+export interface HistorySample {
+  at: number;
+  solarWatts: number;
+  gridWatts: number;
+  homeWatts: number;
+  batteryWatts: number;
+  batteryPercent: number;
+}
+
+export interface LocalHistory {
+  samples: HistorySample[];
+  from: number | null;
+  to: number | null;
+  mock?: boolean;
+}
+
+/** Readings Command Centre has kept (one a minute, up to a day). */
+export async function getLocalHistory(config: CommandCentreConfig): Promise<LocalHistory> {
+  const { status, ok, body, url } = await requestRaw(config, "/api/history");
+  if (!ok) throw describeFailure(status, body, url);
+  const data = (body as { data?: LocalHistory; mock?: boolean } | null)?.data;
+  if (!data || !Array.isArray(data.samples)) {
+    throw new CommandCentreError("Command Centre replied without history.");
+  }
+  return { ...data, mock: (body as { mock?: boolean } | null)?.mock };
+}
+
 export interface GivTcpKeyReport {
   expectedCount: number;
   foundCount: number;

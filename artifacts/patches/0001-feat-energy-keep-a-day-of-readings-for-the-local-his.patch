@@ -1,0 +1,92 @@
+From d02b370114a9027d19f9565dfdd0294f9d82d944 Mon Sep 17 00:00:00 2001
+From: Hudmebac <hudmebac@gmail.com>
+Date: Thu, 3 Dec 2026 23:23:05 +0000
+Subject: [PATCH] feat(energy): keep a day of readings for the local history
+ view
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Each successful refresh now appends one sample a minute (24h, bounded), exposed
+at GET /api/history. Helios Control uses it when the cloud API cannot be spent,
+so the history page shows measured readings instead of an error.
+
+Generated with Codebuff 🤖
+Co-Authored-By: Codebuff <noreply@codebuff.com>
+---
+ src/main/energy-server.mjs | 43 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 43 insertions(+)
+
+diff --git a/src/main/energy-server.mjs b/src/main/energy-server.mjs
+index 14eb31d..ced41ce 100644
+--- a/src/main/energy-server.mjs
++++ b/src/main/energy-server.mjs
+@@ -875,8 +875,35 @@ export function createEnergyServer(config = {}) {
+     lastError: null,
+     startedAt: Date.now(),
+     reading: null,
++    // One sample a minute for a day: enough for a local history view without
++    // keeping every 15-second refresh in memory.
++    history: [],
+   };
+ 
++  const HISTORY_MAX_SAMPLES = 1440;
++  const HISTORY_MIN_GAP_MS = 55_000;
++
++  function recordHistory(reading) {
++    if (!reading) return;
++    const at = Number(reading.at ?? Date.now());
++    const previous = state.history[state.history.length - 1];
++    if (previous && at - previous.at < HISTORY_MIN_GAP_MS) return;
++
++    state.history.push({
++      at,
++      solarWatts: round(num(reading.solarWatts) ?? 0, 0),
++      gridWatts: round(num(reading.gridWatts) ?? 0, 0),
++      homeWatts: round(num(reading.loadWatts) ?? 0, 0),
++      batteryWatts: round(num(reading.batteryWatts ?? reading.batteryPowerWatts) ?? 0, 0),
++      batteryPercent: round(num(reading.batteryPercent) ?? 0, 1),
++    });
++
++    const cutoff = at - 24 * 60 * 60 * 1000;
++    while (state.history.length > HISTORY_MAX_SAMPLES || state.history[0].at < cutoff) {
++      state.history.shift();
++    }
++  }
++
+   let refreshing = null;
+ 
+   async function refreshNow() {
+@@ -895,6 +922,7 @@ export function createEnergyServer(config = {}) {
+         state.snapshot = toContract(reading);
+         state.lastOkAt = Date.now();
+         state.lastError = null;
++        recordHistory(reading);
+       } catch (error) {
+         const message = error instanceof Error ? error.message : String(error);
+         if (message !== state.lastError) {
+@@ -1020,6 +1048,21 @@ export function createEnergyServer(config = {}) {
+       return;
+     }
+ 
++    if (pathname === '/api/history') {
++      const samples = state.history;
++      sendJson(res, 200, {
++        data: {
++          samples,
++          count: samples.length,
++          from: samples[0]?.at ?? null,
++          to: samples[samples.length - 1]?.at ?? null,
++        },
++        source: source.source,
++        mock: source.source === 'mock' || undefined,
++      });
++      return;
++    }
++
+     if (pathname === '/api/givtcp/keys') {
+       if (typeof source.describeKeys !== 'function') {
+         sendJson(res, 501, {
+-- 
+2.43.0
+

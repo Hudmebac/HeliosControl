@@ -875,7 +875,34 @@ export function createEnergyServer(config = {}) {
     lastError: null,
     startedAt: Date.now(),
     reading: null,
+    // One sample a minute for a day: enough for a local history view without
+    // keeping every 15-second refresh in memory.
+    history: [],
   };
+
+  const HISTORY_MAX_SAMPLES = 1440;
+  const HISTORY_MIN_GAP_MS = 55_000;
+
+  function recordHistory(reading) {
+    if (!reading) return;
+    const at = Number(reading.at ?? Date.now());
+    const previous = state.history[state.history.length - 1];
+    if (previous && at - previous.at < HISTORY_MIN_GAP_MS) return;
+
+    state.history.push({
+      at,
+      solarWatts: round(num(reading.solarWatts) ?? 0, 0),
+      gridWatts: round(num(reading.gridWatts) ?? 0, 0),
+      homeWatts: round(num(reading.loadWatts) ?? 0, 0),
+      batteryWatts: round(num(reading.batteryWatts ?? reading.batteryPowerWatts) ?? 0, 0),
+      batteryPercent: round(num(reading.batteryPercent) ?? 0, 1),
+    });
+
+    const cutoff = at - 24 * 60 * 60 * 1000;
+    while (state.history.length > HISTORY_MAX_SAMPLES || state.history[0].at < cutoff) {
+      state.history.shift();
+    }
+  }
 
   let refreshing = null;
 
@@ -895,6 +922,7 @@ export function createEnergyServer(config = {}) {
         state.snapshot = toContract(reading);
         state.lastOkAt = Date.now();
         state.lastError = null;
+        recordHistory(reading);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         if (message !== state.lastError) {
@@ -1017,6 +1045,21 @@ export function createEnergyServer(config = {}) {
 
     if (pathname === '/api/health') {
       sendJson(res, 200, health());
+      return;
+    }
+
+    if (pathname === '/api/history') {
+      const samples = state.history;
+      sendJson(res, 200, {
+        data: {
+          samples,
+          count: samples.length,
+          from: samples[0]?.at ?? null,
+          to: samples[samples.length - 1]?.at ?? null,
+        },
+        source: source.source,
+        mock: source.source === 'mock' || undefined,
+      });
       return;
     }
 
