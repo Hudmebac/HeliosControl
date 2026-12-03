@@ -448,7 +448,7 @@ function AllowanceSpentNotice({
 
 export function DashboardGrid({ apiKey }: DashboardGridProps) {
   // Device identifiers come from the shared store, so a refresh is three calls.
-  const { data, isLoading, error, refetch, stale, allowanceSpent, forcedLocal } =
+  const { data, isLoading, error, refetch, stale, allowanceSpent, forcedReason } =
     useGivEnergyData(apiKey);
   const openSettings = () => appEventBus.emit(OPEN_SETTINGS_EVENT);
 
@@ -567,15 +567,15 @@ export function DashboardGrid({ apiKey }: DashboardGridProps) {
           </Alert>
         </div>
       )}
-      {forcedLocal && (
+      {forcedReason && (
         <div className="md:col-span-3">
           <Alert className="border-amber-500/50 bg-amber-50 text-amber-900 dark:bg-amber-950/30 dark:text-amber-200 [&>svg]:text-amber-600">
             <Gauge className="h-4 w-4" />
             <AlertTitle>Reading from Helios Command Centre</AlertTitle>
             <AlertDescription>
-              The monthly GivEnergy allowance is spent, so these readings come from the
-              local service on your home PC instead of the cloud. Commands still go to
-              the cloud and keep working.
+              {forcedReason === 'allowance'
+                ? 'The monthly GivEnergy allowance is spent, so these readings come from the local service on your home PC instead of the cloud. Commands still go to the cloud and keep working.'
+                : 'GivEnergy is throttling the cloud API right now, so these readings come from the local service on your home PC. Cloud readings resume on their own.'}
             </AlertDescription>
           </Alert>
         </div>

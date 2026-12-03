@@ -94,7 +94,18 @@ export async function _fetchGivEnergyAPI<T>(
           // is the allowance being spent, not a GivEnergy API failure, and the
           // dashboard has its own state for it.
           if (response.status === 429) {
-            throw new ApiBudgetExceededError();
+            // The proxy's own refusal includes the shared tally. A bare 429 is
+            // GivEnergy throttling us, which says nothing about the allowance.
+            let refusal: any = null;
+            try {
+              refusal = await response.json();
+            } catch {
+              refusal = null;
+            }
+            const fromAllowance =
+              !!refusal &&
+              (typeof refusal.budget === 'number' || typeof refusal.total === 'number');
+            throw new ApiBudgetExceededError(fromAllowance ? 'allowance' : 'rate-limited');
           }
 
           let errorBody: any = {};

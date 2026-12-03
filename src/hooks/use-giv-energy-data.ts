@@ -7,7 +7,7 @@ import { useToast } from "@/hooks/use-toast";
 import { useAppSettings } from "@/hooks/use-app-settings";
 import { useApiKey } from "@/hooks/use-api-key";
 import { appEventBus, REFRESH_DASHBOARD_EVENT, DATA_FETCH_COMPLETED_EVENT } from "@/lib/event-bus";
-import { ApiBudgetExceededError } from "@/lib/api-cache";
+import { ApiBudgetExceededError, type CloudRefusalReason } from "@/lib/api-cache";
 import { isBudgetExhausted, suggestedRefreshIntervalSec } from "@/lib/api-usage";
 import { useApiUsage } from "@/hooks/use-api-usage";
 import {
@@ -43,9 +43,10 @@ export function useGivEnergyData(apiKey: string | null) {
   // Distinct from `error`: the allowance being spent is a known state the
   // dashboard explains, not a failure it reports.
   const [allowanceSpent, setAllowanceSpent] = useState(false);
-  // True when the readings on screen come from Command Centre only because the
-  // cloud allowance is spent, so the dashboard can say where they came from.
-  const [forcedLocal, setForcedLocal] = useState(false);
+  // Why the readings on screen come from Command Centre instead of the cloud,
+  // so the dashboard can say so accurately: a spent allowance is not the same
+  // as GivEnergy throttling us for a minute.
+  const [forcedReason, setForcedReason] = useState<CloudRefusalReason | null>(null);
   const { usage: apiUsage } = useApiUsage();
   const { toast } = useToast();
   const { refreshInterval, isSettingsLoaded } = useAppSettings();
@@ -85,6 +86,7 @@ export function useGivEnergyData(apiKey: string | null) {
         getCommandCentreSnapshot({ baseUrl: dataSource.baseUrl, token: dataSource.token });
 
       let usedLocal = viaCommandCentre;
+      let fallbackReason: CloudRefusalReason | null = null;
       let newData: RealTimeData;
       try {
         newData = usedLocal
@@ -100,6 +102,7 @@ export function useGivEnergyData(apiKey: string | null) {
         if (e instanceof ApiBudgetExceededError && hasCommandCentreAddress(dataSource)) {
           newData = await readLocal();
           usedLocal = true;
+          fallbackReason = e.reason;
         } else {
           throw e;
         }
@@ -107,7 +110,13 @@ export function useGivEnergyData(apiKey: string | null) {
 
       setData(newData);
       setAllowanceSpent(false);
-      setForcedLocal(source.forcedLocal || (usedLocal && !viaCommandCentre));
+      setForcedReason(
+        source.forcedLocal
+          ? 'allowance'
+          : usedLocal && !viaCommandCentre
+            ? fallbackReason ?? 'allowance'
+            : null
+      );
 
       // A stale reading still comes back as data; say so rather than passing it
       // off as a fresh one.
@@ -288,5 +297,5 @@ export function useGivEnergyData(apiKey: string | null) {
     }
   }, []);
 
-  return { data, isLoading, error, refetch, stale, allowanceSpent, forcedLocal };
+  return { data, isLoading, error, refetch, stale, allowanceSpent, forcedReason };
 }

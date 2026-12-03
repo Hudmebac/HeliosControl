@@ -19,12 +19,20 @@
 
 import { isBudgetExhausted, startApiUsagePolling } from './api-usage';
 
+/** Why the cloud refused a read: the allowance is gone, or GivEnergy is throttling. */
+export type CloudRefusalReason = 'allowance' | 'rate-limited';
+
 export class ApiBudgetExceededError extends Error {
-  constructor() {
+  readonly reason: CloudRefusalReason;
+
+  constructor(reason: CloudRefusalReason = 'allowance') {
     super(
-      'Monthly GivEnergy API allowance used up. Automatic refreshing is paused — raise the allowance in Settings or reset the counter once GivEnergy\'s quota renews.'
+      reason === 'allowance'
+        ? 'Monthly GivEnergy API allowance used up. Automatic refreshing is paused — raise the allowance in Settings or reset the counter once GivEnergy\'s quota renews.'
+        : 'GivEnergy is rate-limiting the cloud API right now. Readings will resume from the cloud once it lets up.'
     );
     this.name = 'ApiBudgetExceededError';
+    this.reason = reason;
   }
 }
 
