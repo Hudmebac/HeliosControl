@@ -26,12 +26,14 @@ import {
   AccordionTrigger,
 } from "@/components/ui/accordion";
 import { Button } from "@/components/ui/button";
-import { Copy } from "lucide-react";
+import { Activity, Loader2, RefreshCw, Server } from "lucide-react";
 import { useApiKey } from "@/hooks/use-api-key";
+import { ApiUsagePanel } from "@/components/settings/ApiUsagePanel";
+import { DataSourcePanel } from "@/components/settings/DataSourcePanel";
 
 export function SettingsSheetContent() {
   const { refreshInterval, setRefreshInterval, refreshIntervalOptions, isSettingsLoaded } = useAppSettings();
-  const { inverterSerial, evChargerId } = useApiKey();
+  const { apiKey, inverterSerial, evChargerId, fetchAndSetDeviceIDs, isDeviceIDsLoading } = useApiKey();
 
   return (
     <SheetContent className="w-full sm:max-w-lg overflow-y-auto">
@@ -73,6 +75,29 @@ export function SettingsSheetContent() {
                   <span className="text-sm text-muted-foreground break-all">{evChargerId || 'N/A'}</span>
                 </div>
               </div>
+
+              <Separator />
+
+              <div className="space-y-2">
+                <p className="text-xs text-muted-foreground">
+                  Identifiers are stored in this browser and only looked up again when you ask, which
+                  avoids spending API calls on every visit.
+                </p>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={!apiKey || isDeviceIDsLoading}
+                  onClick={() => apiKey && fetchAndSetDeviceIDs(apiKey)}
+                >
+                  {isDeviceIDsLoading ? (
+                    <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                  ) : (
+                    <RefreshCw className="mr-2 h-4 w-4" />
+                  )}
+                  Look up devices again
+                </Button>
+              </div>
             </AccordionContent>
           </AccordionItem>
 
@@ -82,6 +107,30 @@ export function SettingsSheetContent() {
             </AccordionTrigger>
             <AccordionContent className="pt-4">
               <AccountCard />
+            </AccordionContent>
+          </AccordionItem>
+
+          <AccordionItem value="data-source">
+            <AccordionTrigger className="text-lg font-semibold hover:no-underline">
+              <span className="flex items-center">
+                <Server className="mr-2 h-4 w-4 text-muted-foreground" />
+                Data Source
+              </span>
+            </AccordionTrigger>
+            <AccordionContent className="pt-4">
+              <DataSourcePanel />
+            </AccordionContent>
+          </AccordionItem>
+
+          <AccordionItem value="api-usage">
+            <AccordionTrigger className="text-lg font-semibold hover:no-underline">
+              <span className="flex items-center">
+                <Activity className="mr-2 h-4 w-4 text-muted-foreground" />
+                API Usage
+              </span>
+            </AccordionTrigger>
+            <AccordionContent className="pt-4">
+              <ApiUsagePanel />
             </AccordionContent>
           </AccordionItem>
         </Accordion>
@@ -103,7 +152,9 @@ export function SettingsSheetContent() {
                 <SelectContent>
                   {refreshIntervalOptions.map((option) => (
                     <SelectItem key={option} value={String(option)}>
-                      {option} seconds
+                      {option >= 60
+                        ? `${option / 60} minute${option === 60 ? '' : 's'}`
+                        : `${option} seconds`}
                     </SelectItem>
                   ))}
                 </SelectContent>

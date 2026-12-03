@@ -577,7 +577,7 @@ export default function EnergyHistoryPage() {
                 <TableHeader>
                   <TableRow>
                     {tableColumns.map((col, index) => (
-                      <TableHead key={index}>{typeof col.Header === 'function' ? col.Header({}) : col.Header}</TableHead>
+                      <TableHead key={index}>{typeof col.Header === 'function' ? col.Header() : col.Header}</TableHead>
                     ))}
                   </TableRow>
                 </TableHeader>

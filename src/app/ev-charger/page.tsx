@@ -21,6 +21,7 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 import { useApiKey } from '@/hooks/use-api-key';
 import { useToast } from '@/hooks/use-toast';
 import { mapEVChargerAPIStatus } from '@/lib/givenergy';
+import { trackProxyRequest } from '@/lib/api-cache';
 import { format, parseISO, formatISO, subDays, differenceInMinutes } from 'date-fns';
 import type { EVChargerAPIRule, EVChargerDeviceScheduleListResponse, EVChargerSetSchedulePayload, EVChargerClearScheduleResponse, NamedEVChargerSchedule, RawDeviceApiScheduleEntry, RawDeviceApiPeriod } from '@/lib/types';
 import { ScheduleDialog } from '@/components/ev-charger/ScheduleDialog';
@@ -84,6 +85,8 @@ const EVChargerPage = () => {
   const [isSyncingFromDevice, setIsSyncingFromDevice] = useState(false);
 
 
+  const [activeTab, setActiveTab] = useState<string>('overview');
+
   const [settingsLegacy, setSettingsLegacy] = useState<any>({
     solarCharging: false,
     plugAndCharge: false,
@@ -134,7 +137,7 @@ const EVChargerPage = () => {
   const chargePowerLimitPresets = CHARGE_LIMIT_OPTIONS;
 
 
-  const getAuthHeaders = useCallback(() => {
+  const getAuthHeaders = useCallback((): Record<string, string> => {
     if (!apiKey) return {};
     return {
       'Authorization': `Bearer ${apiKey}`,
@@ -142,6 +145,17 @@ const EVChargerPage = () => {
       'Accept': 'application/json',
     };
   }, [apiKey]);
+
+  // All GivEnergy traffic from this page is routed through here so the shared
+  // usage tally stays accurate and a command clears anything it invalidated.
+  const apiFetch = useCallback((path: string, init?: RequestInit): Promise<Response> => {
+    const headers = {
+      ...getAuthHeaders(),
+      ...((init?.headers as Record<string, string>) || {}),
+    };
+    trackProxyRequest(path, String(init?.method || 'GET').toUpperCase());
+    return fetch(`/api/proxy-givenergy${path}`, { ...init, headers });
+  }, [getAuthHeaders]);
 
   const handleApiError = useCallback(async (response: Response, operationName: string) => {
     let errorPayload: { error?: string; message?: string; details?: any } = {
@@ -178,7 +192,7 @@ const EVChargerPage = () => {
     try {
       const headers = getAuthHeaders();
       // Fetch Plug & Charge state using the command endpoint's GET method to see its current config
-      const plugAndGoStatusResponse = await fetch(`/api/proxy-givenergy/ev-charger/${chargerUuid}/commands/set-plug-and-go`, { headers });
+      const plugAndGoStatusResponse = await apiFetch(`/ev-charger/${chargerUuid}/commands/set-plug-and-go`, { headers });
       let plugAndGoEnabled = false;
       if (plugAndGoStatusResponse.ok) {
         const plugAndGoStatusData = await plugAndGoStatusResponse.json();
@@ -200,11 +214,11 @@ const EVChargerPage = () => {
       }
 
 
-      const chargeRateResponse = await fetch(`/api/proxy-givenergy/ev-charger/${chargerUuid}/read/621`, { headers });
+      const chargeRateResponse = await apiFetch(`/ev-charger/${chargerUuid}/read/621`, { headers });
       const chargeRateData = await chargeRateResponse.json();
       const chargeRateLimit = chargeRateData?.data?.value;
 
-      const batteryDischargeResponse = await fetch(`/api/proxy-givenergy/inverter/${inverterSerial}/settings/107/read`, { headers });
+      const batteryDischargeResponse = await apiFetch(`/inverter/${inverterSerial}/settings/107/read`, { headers });
       const batteryDischargeData = await batteryDischargeResponse.json();
       const maxBatteryDischargeToEvcSetting = batteryDischargeData?.data?.value || 0;
 
@@ -226,7 +240,7 @@ const EVChargerPage = () => {
     setDeviceActiveScheduleName(null);
     try {
         const headers = getAuthHeaders();
-        const response = await fetch(`/api/proxy-givenergy/ev-charger/${chargerUuid}/commands/set-schedule`, { headers, cache: 'no-store' });
+        const response = await apiFetch(`/ev-charger/${chargerUuid}/commands/set-schedule`, { headers, cache: 'no-store' });
 
         if (!response.ok) {
             if (response.status === 404) {
@@ -270,7 +284,7 @@ const EVChargerPage = () => {
     let activeDeviceScheduleNameFromSync: string | null = null;
     try {
       const headers = getAuthHeaders();
-      const response = await fetch(`/api/proxy-givenergy/ev-charger/${evChargerData.uuid}/commands/set-schedule`, { headers, cache: 'no-store' });
+      const response = await apiFetch(`/ev-charger/${evChargerData.uuid}/commands/set-schedule`, { headers, cache: 'no-store' });
 
       if (!response.ok) {
         await handleApiError(response, 'syncing schedules from device');
@@ -282,7 +296,6 @@ const EVChargerPage = () => {
       if (scheduleListResponse && scheduleListResponse.data && Array.isArray(scheduleListResponse.data.schedules)) {
         let importedCount = 0;
         let updatedCount = 0;
- let updatedLocalSchedules: NamedEVChargerSchedule[] = [...localSchedules]; // Start with current local schedules
 
         for (const deviceSchedule of scheduleListResponse.data.schedules) {
           if (deviceSchedule.periods && deviceSchedule.periods.length > 0) {
@@ -301,27 +314,11 @@ const EVChargerPage = () => {
               }],
             };
 
-            // Call addLocalSchedule but capture the returned schedule object with ID/timestamps
-            const result = addLocalSchedule(scheduleToSave, true); // Use internal flag if available, or modify addLocalSchedule to return the saved schedule
+            // The hook owns the local list and updates its own state.
+            const result = addLocalSchedule(scheduleToSave);
             if (result.type === 'added') importedCount++;
             if (result.type === 'updated') updatedCount++;
 
- // Manually update the temporary local schedules array
-            if (result.schedule) { // Assuming addLocalSchedule returns { type: 'added' | 'updated', id: string, schedule: NamedEVChargerSchedule }
-                const existingIndex = updatedLocalSchedules.findIndex(s => s.id === result.schedule.id);
- if (existingIndex !== -1) {
-                    updatedLocalSchedules[existingIndex] = result.schedule;
-                } else {
-                    updatedLocalSchedules.push(result.schedule);
-                }
-            } else {
- // If addLocalSchedule doesn't return the schedule object, you might need a separate
- // call to retrieve it or adjust addLocalSchedule to return the updated list.
- // For now, we'll rely on reloadSchedules (which we're removing) or hope
- // addLocalSchedule updates the state directly in a way that will be reflected
- // after this function completes. Let's assume addLocalSchedule DOES update
- // the state in a way that the final setSchedules call will reflect the changes.
-            }
             if (deviceSchedule.is_active) {
               activeDeviceScheduleNameFromSync = scheduleToSave.name;
             }
@@ -371,7 +368,7 @@ const EVChargerPage = () => {
 
         // Step 1: Check for existing schedule on device to get its ID
         const headers = getAuthHeaders();
-        const deviceSchedulesResponse = await fetch(`/api/proxy-givenergy/ev-charger/${evChargerData.uuid}/commands/set-schedule`, { headers, cache: 'no-store' });
+        const deviceSchedulesResponse = await apiFetch(`/ev-charger/${evChargerData.uuid}/commands/set-schedule`, { headers, cache: 'no-store' });
         
         let deviceScheduleIdToUpdate: number | undefined = undefined;
         if (deviceSchedulesResponse.ok) {
@@ -406,7 +403,7 @@ const EVChargerPage = () => {
         };
 
         // Step 3: Send the schedule data to the device
-        const setScheduleResponse = await fetch(`/api/proxy-givenergy/ev-charger/${evChargerData.uuid}/commands/set-schedule`, {
+        const setScheduleResponse = await apiFetch(`/ev-charger/${evChargerData.uuid}/commands/set-schedule`, {
           method: 'POST',
           headers,
           body: JSON.stringify(payloadToDevice),
@@ -418,7 +415,7 @@ const EVChargerPage = () => {
         }
 
         // Step 4: Re-fetch schedules to get the ID for activation
-        const getSchedulesAfterUpdateResponse = await fetch(`/api/proxy-givenergy/ev-charger/${evChargerData.uuid}/commands/set-schedule`, { headers, cache: 'no-store' });
+        const getSchedulesAfterUpdateResponse = await apiFetch(`/ev-charger/${evChargerData.uuid}/commands/set-schedule`, { headers, cache: 'no-store' });
         if (!getSchedulesAfterUpdateResponse.ok) {
             throw new Error(`Could not fetch device schedules after updating to get ID for activation.`);
         }
@@ -431,7 +428,7 @@ const EVChargerPage = () => {
         }
         
         // Step 5: Activate the schedule
-        const activateResponse = await fetch(`/api/proxy-givenergy/ev-charger/${evChargerData.uuid}/commands/set-active-schedule`, {
+        const activateResponse = await apiFetch(`/ev-charger/${evChargerData.uuid}/commands/set-active-schedule`, {
           method: 'POST',
           headers,
           body: JSON.stringify({ schedule_id: deviceScheduleForActivation.id }),
@@ -537,7 +534,7 @@ const EVChargerPage = () => {
     if (!apiKey || !chargerUuid) return;
     try {
       const headers = getAuthHeaders();
-      const response = await fetch(`/api/proxy-givenergy/ev-charger/${chargerUuid}/commands/adjust-charge-power-limit`, { headers });
+      const response = await apiFetch(`/ev-charger/${chargerUuid}/commands/adjust-charge-power-limit`, { headers });
       if (!response.ok) {
         await handleApiError(response, 'fetching charge power limit');
         setCommandChargePowerLimit(null);
@@ -560,7 +557,7 @@ const EVChargerPage = () => {
     if (!apiKey || !chargerUuid) return;
     try {
       const headers = getAuthHeaders();
-      const response = await fetch(`/api/proxy-givenergy/ev-charger/${chargerUuid}/commands/set-session-energy-limit`, { headers });
+      const response = await apiFetch(`/ev-charger/${chargerUuid}/commands/set-session-energy-limit`, { headers });
       if (!response.ok) {
         await handleApiError(response, 'fetching session energy limit');
         setCommandSessionEnergyLimit(null);
@@ -593,68 +590,22 @@ const EVChargerPage = () => {
     }
     try {
       const headers = getAuthHeaders();
-      const chargerResponse = await fetch('/api/proxy-givenergy/ev-charger', { headers });
-      if (!chargerResponse.ok) {
-        await handleApiError(chargerResponse, 'fetching EV charger list');
-        setEvChargerData(null);
-        if (!isSoftRefresh) setIsLoadingEvData(false);
-        return;
-      }
-      const chargerListData = await chargerResponse.json();
 
-      let chargerUuid = null;
-      if (chargerListData && chargerListData.data && chargerListData.data.length > 0 && chargerListData.data[0].uuid) {
-        chargerUuid = chargerListData.data[0].uuid;
-      } else if (storedEvChargerId) {
-        chargerUuid = storedEvChargerId;
-      }
-
-      if (chargerUuid) {
-        setEvChargerData((prev: any) => ({ ...prev, uuid: chargerUuid }));
-
-        const specificChargerResponse = await fetch(`/api/proxy-givenergy/ev-charger/${chargerUuid}`, { headers });
-        if (!specificChargerResponse.ok) {
-          await handleApiError(specificChargerResponse, `fetching EV charger ${chargerUuid}`);
-          if (!isSoftRefresh) setIsLoadingEvData(false);
+      // The charger UUID is already stored in this browser, so the charger list
+      // (a discovery call) is only needed on first use.
+      let chargerUuid: string | null = storedEvChargerId || null;
+      if (!chargerUuid) {
+        const chargerResponse = await apiFetch('/ev-charger', { headers });
+        if (!chargerResponse.ok) {
+          await handleApiError(chargerResponse, 'fetching EV charger list');
+          setEvChargerData(null);
           return;
         }
-        const specificChargerData = await specificChargerResponse.json();
+        const chargerListData = await chargerResponse.json();
+        chargerUuid = chargerListData?.data?.[0]?.uuid ?? null;
+      }
 
-        if (specificChargerData && specificChargerData.data) {
-          const chargerDetails = specificChargerData.data;
-          setEvChargerData((prevData: any) => ({
-            ...prevData,
-            uuid: chargerDetails.uuid,
-            online: chargerDetails.online,
-            status: chargerDetails.status,
-            type: chargerDetails.type,
-            serial_number: chargerDetails.serial_number,
-            alias: chargerDetails.alias,
-            went_offline_at: chargerDetails.went_offline_at
-          }));
-
-          const meterResponse = await fetch(`/api/proxy-givenergy/ev-charger/${chargerUuid}/meter-data`, { headers });
-          if (!meterResponse.ok) {
-            console.warn(`Failed to fetch meter data for EV charger ${chargerUuid}. Status: ${meterResponse.status}`);
-             setEvChargerData((prevData: any) => ({ ...prevData, current_power: null }));
-          } else {
-            const meterData = await meterResponse.json();
-            let currentPower = null;
-            if (meterData && meterData.data && meterData.data.length > 0 && meterData.data[0].measurements) {
-                const latestMeterReading = meterData.data[0];
-                const powerMeasurement = latestMeterReading.measurements.find((m: any) => m.measurand === 13);
-                if (powerMeasurement) {
-                    currentPower = powerMeasurement.value;
-                }
-            }
-            setEvChargerData((prevData: any) => ({ ...prevData, current_power: currentPower }));
-          }
-          fetchDeviceActiveScheduleInfo(chargerDetails.uuid);
-
-        } else {
-          if (!isSoftRefresh) setEvChargerData(null);
-        }
-      } else {
+      if (!chargerUuid) {
         setEvChargerData(null);
         if (!isSoftRefresh) {
           toast({
@@ -663,7 +614,51 @@ const EVChargerPage = () => {
             description: "No EV charger was found associated with your API key.",
           });
         }
+        return;
       }
+
+      const specificChargerResponse = await apiFetch(`/ev-charger/${chargerUuid}`, { headers });
+      if (!specificChargerResponse.ok) {
+        await handleApiError(specificChargerResponse, `fetching EV charger ${chargerUuid}`);
+        return;
+      }
+      const specificChargerData = await specificChargerResponse.json();
+
+      if (!specificChargerData?.data) {
+        if (!isSoftRefresh) setEvChargerData(null);
+        return;
+      }
+
+      const chargerDetails = specificChargerData.data;
+
+      // Live power comes from the status endpoint. Meter data is only requested
+      // as a fallback, saving a call on every load.
+      let currentPower: number | null = null;
+      const statusResponse = await apiFetch(`/ev-charger/${chargerUuid}/status`, { headers });
+      if (statusResponse.ok) {
+        const statusData = await statusResponse.json();
+        const power = statusData?.data?.charge_session?.power;
+        currentPower = typeof power === 'number' ? power : null;
+      } else {
+        const meterResponse = await apiFetch(`/ev-charger/${chargerUuid}/meter-data`, { headers });
+        if (meterResponse.ok) {
+          const meterData = await meterResponse.json();
+          const latestMeterReading = meterData?.data?.[0];
+          const powerMeasurement = latestMeterReading?.measurements?.find((m: any) => m.measurand === 13);
+          currentPower = powerMeasurement?.value ?? null;
+        }
+      }
+
+      setEvChargerData({
+        uuid: chargerDetails.uuid,
+        online: chargerDetails.online,
+        status: chargerDetails.status,
+        type: chargerDetails.type,
+        serial_number: chargerDetails.serial_number,
+        alias: chargerDetails.alias,
+        went_offline_at: chargerDetails.went_offline_at,
+        current_power: currentPower,
+      });
     } catch (error) {
       console.error('Error fetching EV charger data:', error);
       if (!isSoftRefresh) setEvChargerData(null);
@@ -672,7 +667,7 @@ const EVChargerPage = () => {
         setIsLoadingEvData(false);
       }
     }
-  }, [apiKey, storedEvChargerId, getAuthHeaders, toast, fetchDeviceActiveScheduleInfo, handleApiError]);
+  }, [apiKey, storedEvChargerId, getAuthHeaders, toast, handleApiError]);
 
 
  const fetchChargingSessions = useCallback(async (page = 1, append = false, startDate?: Date, endDate?: Date) => {
@@ -691,7 +686,7 @@ const EVChargerPage = () => {
              params.append('end_time', formatISO(endDate, { representation: 'date' }));
         }
 
-        const response = await fetch(`/api/proxy-givenergy/ev-charger/${evChargerData.uuid}/charging-sessions?${params.toString()}`, { headers });
+        const response = await apiFetch(`/ev-charger/${evChargerData.uuid}/charging-sessions?${params.toString()}`, { headers });
 
         if (!response.ok) {
             await handleApiError(response, 'fetching charging sessions');
@@ -705,7 +700,10 @@ const EVChargerPage = () => {
             const currentData = append ? [...chargingSessionsData, ...sortedData] : sortedData;
             setChargingSessionsData(currentData);
 
-            const statuses = new Set(currentData.map((session: any) => session.stop_reason || (session.stopped_at ? 'Completed' : 'Active')));
+            const statuses = new Set<string>();
+            currentData.forEach((session: any) => {
+                statuses.add(String(session.stop_reason || (session.stopped_at ? 'Completed' : 'Active')));
+            });
             setUniqueSessionStatuses(Array.from(statuses));
 
             setChargingSessionsPage(page);
@@ -749,7 +747,7 @@ const EVChargerPage = () => {
              params.append('end_time', formatISO(sessionFilterEndDate, { representation: 'date' }));
         }
 
-      const response = await fetch(`/api/proxy-givenergy/ev-charger/${evChargerData.uuid}/charging-sessions?${params.toString()}`, { headers }); // Using charging-sessions as per clarification
+      const response = await apiFetch(`/ev-charger/${evChargerData.uuid}/charging-sessions?${params.toString()}`, { headers }); // Using charging-sessions as per clarification
 
       if (!response.ok) {
         await handleApiError(response, 'fetching device events (charging sessions)');
@@ -776,14 +774,13 @@ const EVChargerPage = () => {
     }
   }, [apiKey, isLoadingApiKey, fetchEvChargerData]);
 
+  // Overview controls. These two values are shown on the default tab.
   useEffect(() => {
     if (evChargerData?.uuid && apiKey) {
       setIsLoadingCommandSettings(true);
       Promise.all([
-        fetchLegacySettings(evChargerData.uuid),
         fetchCurrentChargePowerLimit(evChargerData.uuid),
         fetchCurrentSessionEnergyLimit(evChargerData.uuid),
-        fetchChargingSessions(1, false, sessionFilterStartDate, sessionFilterEndDate)
       ]).finally(() => {
         setIsLoadingCommandSettings(false);
       });
@@ -791,11 +788,34 @@ const EVChargerPage = () => {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [evChargerData?.uuid, apiKey]);
 
+  // Tab-specific data is only fetched when that tab is actually opened, rather
+  // than spending calls on every page load.
+  useEffect(() => {
+    if (activeTab === 'schedules' && evChargerData?.uuid && apiKey) {
+      fetchDeviceActiveScheduleInfo(evChargerData.uuid);
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab, evChargerData?.uuid, apiKey]);
+
+  useEffect(() => {
+    if (activeTab === 'settings' && evChargerData?.uuid && apiKey) {
+      fetchLegacySettings(evChargerData.uuid);
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab, evChargerData?.uuid, apiKey]);
+
+  useEffect(() => {
+    if (activeTab === 'analytics' && evChargerData?.uuid && apiKey) {
+      fetchChargingSessions(1, false, sessionFilterStartDate, sessionFilterEndDate);
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab, evChargerData?.uuid, apiKey]);
+
 
   const handleStartCharge = async () => {
     if (!apiKey || !evChargerData?.uuid) return;
     try {
-      const response = await fetch(`/api/proxy-givenergy/ev-charger/${evChargerData.uuid}/commands/start-charge`, {
+      const response = await apiFetch(`/ev-charger/${evChargerData.uuid}/commands/start-charge`, {
         method: 'POST',
         headers: getAuthHeaders(),
       });
@@ -819,7 +839,7 @@ const EVChargerPage = () => {
   const handleStopCharge = async () => {
     if (!apiKey || !evChargerData?.uuid) return;
     try {
-      const response = await fetch(`/api/proxy-givenergy/ev-charger/${evChargerData.uuid}/commands/stop-charge`, {
+      const response = await apiFetch(`/ev-charger/${evChargerData.uuid}/commands/stop-charge`, {
         method: 'POST',
         headers: getAuthHeaders(),
       });
@@ -847,7 +867,7 @@ const EVChargerPage = () => {
         return;
     }
     try {
-      const response = await fetch(`/api/proxy-givenergy/ev-charger/${evChargerData.uuid}/commands/adjust-charge-power-limit`, {
+      const response = await apiFetch(`/ev-charger/${evChargerData.uuid}/commands/adjust-charge-power-limit`, {
         method: 'POST',
         headers: getAuthHeaders(),
         body: JSON.stringify({ limit: newLimit }),
@@ -881,7 +901,7 @@ const EVChargerPage = () => {
         return;
     }
     try {
-      const response = await fetch(`/api/proxy-givenergy/ev-charger/${evChargerData.uuid}/commands/set-session-energy-limit`, {
+      const response = await apiFetch(`/ev-charger/${evChargerData.uuid}/commands/set-session-energy-limit`, {
         method: 'POST',
         headers: getAuthHeaders(),
         body: JSON.stringify({ limit: limitValue }),
@@ -906,7 +926,7 @@ const EVChargerPage = () => {
     if (!apiKey || !inverterSerial) return;
     setSettingsLegacy((prevSettings: any) => ({ ...prevSettings, solarCharging: checked }));
     try {
-      const response = await fetch(`/api/proxy-givenergy/inverter/${inverterSerial}/settings/106/write`, {
+      const response = await apiFetch(`/inverter/${inverterSerial}/settings/106/write`, {
         method: 'POST',
         headers: getAuthHeaders(),
         body: JSON.stringify({ value: checked ? 2 : 0 }),
@@ -927,7 +947,7 @@ const EVChargerPage = () => {
     setSettingsLegacy((prevSettings: any) => ({ ...prevSettings, plugAndCharge: checked }));
 
     try {
-      const response = await fetch(`/api/proxy-givenergy/ev-charger/${evChargerData.uuid}/commands/set-plug-and-go`, {
+      const response = await apiFetch(`/ev-charger/${evChargerData.uuid}/commands/set-plug-and-go`, {
         method: 'POST',
         headers: getAuthHeaders(),
         body: JSON.stringify({ enabled: checked }),
@@ -959,7 +979,7 @@ const EVChargerPage = () => {
      if (!apiKey || !inverterSerial) return;
     setSettingsLegacy((prevSettings: any) => ({ ...prevSettings, maxBatteryDischargeToEvc: value[0] * 1000 }));
     try {
-      const response = await fetch(`/api/proxy-givenergy/inverter/${inverterSerial}/settings/107/write`, {
+      const response = await apiFetch(`/inverter/${inverterSerial}/settings/107/write`, {
         method: 'POST',
         headers: getAuthHeaders(),
         body: JSON.stringify({ value: value[0] * 1000 }),
@@ -978,7 +998,7 @@ const EVChargerPage = () => {
     if (!apiKey || !evChargerData?.uuid) return;
     setSettingsLegacy((prevSettings: any) => ({ ...prevSettings, chargeRate: value[0] }));
     try {
-      const response = await fetch(`/api/proxy-givenergy/ev-charger/${evChargerData.uuid}/settings/621/write`, {
+      const response = await apiFetch(`/ev-charger/${evChargerData.uuid}/settings/621/write`, {
         method: 'POST',
         headers: getAuthHeaders(),
         body: JSON.stringify({ value: value[0] }),
@@ -1161,7 +1181,7 @@ const EVChargerPage = () => {
               <CardContent><p>No EV charger details could be retrieved. Please ensure your API key is correct, your EV charger is registered with GivEnergy, and it's online. You can check your API key in the settings (gear icon in the header).</p></CardContent>
             </Card>
           ) : (
-            <Tabs defaultValue="overview" className="w-full">
+            <Tabs value={activeTab} onValueChange={setActiveTab} className="w-full">
               <TabsList className="grid w-full grid-cols-2 md:grid-cols-4 mb-6">
                 <TabsTrigger value="overview" className="min-w-max"><PlugZap className="mr-2 h-4 w-4" />Overview</TabsTrigger>
                 <TabsTrigger value="schedules"><CalendarDays className="mr-2 h-4 w-4" />Schedules</TabsTrigger>

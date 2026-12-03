@@ -1,11 +1,27 @@
-
 "use client"
 
 import { useState, useEffect, useCallback } from "react";
 
 const REFRESH_INTERVAL_STORAGE_KEY = "helios-control-refresh-interval";
-export const DEFAULT_REFRESH_INTERVAL = 60; // seconds
-export const REFRESH_INTERVAL_OPTIONS = [5, 10, 15, 30, 60, 90, 120, 150, 180]; // seconds
+
+/**
+ * Default is five minutes.
+ *
+ * GivEnergy's cloud allowance is around 10,000 calls a month. A 60-second
+ * dashboard poll at three calls per refresh is roughly 130,000 calls a month,
+ * so the old default could exhaust an account in days.
+ */
+export const DEFAULT_REFRESH_INTERVAL = 300; // seconds
+export const MIN_REFRESH_INTERVAL = 60; // seconds
+export const REFRESH_INTERVAL_OPTIONS = [60, 120, 300, 600, 900, 1800];
+
+function coerceInterval(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_REFRESH_INTERVAL;
+  if (REFRESH_INTERVAL_OPTIONS.includes(value)) return value;
+  // Snap older stored values (5s, 10s, 15s, 30s, 90s, ...) to something sustainable.
+  if (value < MIN_REFRESH_INTERVAL) return MIN_REFRESH_INTERVAL;
+  return REFRESH_INTERVAL_OPTIONS.find((option) => option >= value) ?? DEFAULT_REFRESH_INTERVAL;
+}
 
 export function useAppSettings() {
   const [refreshInterval, setRefreshIntervalState] = useState<number>(DEFAULT_REFRESH_INTERVAL);
@@ -16,38 +32,34 @@ export function useAppSettings() {
     try {
       const storedInterval = localStorage.getItem(REFRESH_INTERVAL_STORAGE_KEY);
       if (storedInterval) {
-        const parsedInterval = parseInt(storedInterval, 10);
-        if (REFRESH_INTERVAL_OPTIONS.includes(parsedInterval)) {
-          setRefreshIntervalState(parsedInterval);
-        } else {
-          localStorage.setItem(REFRESH_INTERVAL_STORAGE_KEY, String(DEFAULT_REFRESH_INTERVAL));
+        const parsed = parseInt(storedInterval, 10);
+        const coerced = coerceInterval(parsed);
+        setRefreshIntervalState(coerced);
+        if (coerced !== parsed) {
+          localStorage.setItem(REFRESH_INTERVAL_STORAGE_KEY, String(coerced));
         }
       } else {
-         localStorage.setItem(REFRESH_INTERVAL_STORAGE_KEY, String(DEFAULT_REFRESH_INTERVAL));
+        localStorage.setItem(REFRESH_INTERVAL_STORAGE_KEY, String(DEFAULT_REFRESH_INTERVAL));
       }
     } catch (error) {
       console.error("Failed to load refresh interval from localStorage:", error);
-      // Set to default if localStorage access fails or value is corrupted
-      localStorage.setItem(REFRESH_INTERVAL_STORAGE_KEY, String(DEFAULT_REFRESH_INTERVAL));
       setRefreshIntervalState(DEFAULT_REFRESH_INTERVAL);
     }
   }, []);
 
   const setRefreshInterval = useCallback((newInterval: number) => {
-    if (REFRESH_INTERVAL_OPTIONS.includes(newInterval)) {
-      try {
-        localStorage.setItem(REFRESH_INTERVAL_STORAGE_KEY, String(newInterval));
-        setRefreshIntervalState(newInterval);
-      } catch (error) {
-        console.error("Failed to save refresh interval to localStorage:", error);
-      }
-    } else {
-      console.warn(`Attempted to set invalid refresh interval: ${newInterval}`);
+    const coerced = coerceInterval(newInterval);
+    try {
+      localStorage.setItem(REFRESH_INTERVAL_STORAGE_KEY, String(coerced));
+      setRefreshIntervalState(coerced);
+    } catch (error) {
+      console.error("Failed to save refresh interval to localStorage:", error);
     }
   }, []);
 
-  return { 
-    refreshInterval: isMounted ? refreshInterval : DEFAULT_REFRESH_INTERVAL, // Return default until mounted to avoid hydration issues
+  return {
+    // Return the default until mounted to avoid hydration mismatch.
+    refreshInterval: isMounted ? refreshInterval : DEFAULT_REFRESH_INTERVAL,
     setRefreshInterval,
     refreshIntervalOptions: REFRESH_INTERVAL_OPTIONS,
     isSettingsLoaded: isMounted,

@@ -6,7 +6,7 @@ const GIVENERGY_API_TARGET_BASE = 'https://api.givenergy.cloud/v1';
 // Helper function to handle responses from GivEnergy API
 async function handleGivEnergyResponse(apiResponse: Response, targetUrl: string): Promise<NextResponse> {
   if (!apiResponse.ok) {
-    let errorPayload: { error?: string; message?: string; details?: any } = {};
+    let errorPayload: { error?: string; message?: string; details?: any; data?: any } = {};
     try {
       errorPayload = await apiResponse.json();
     } catch (parseError) {
@@ -58,10 +58,11 @@ async function handleGivEnergyResponse(apiResponse: Response, targetUrl: string)
 
 export async function GET(
   request: NextRequest,
-  { params }: { params: { slug: string[] } }
+  { params }: { params: Promise<{ slug: string[] }> }
 ): Promise<NextResponse> {
-  // In Next.js App Router, params is directly available and does not need awaiting.
-  const slugPath = params.slug.join('/');
+  // Next.js 15 hands route params in as a promise.
+  const { slug } = await params;
+  const slugPath = (slug ?? []).join('/');
   const requestUrl = new URL(request.url);
   const searchParams = requestUrl.search;
 
@@ -90,10 +91,11 @@ export async function GET(
 
 export async function POST(
   request: NextRequest,
-  { params }: { params: { slug: string[] } }
+  { params }: { params: Promise<{ slug: string[] }> }
 ): Promise<NextResponse> {
-  // In Next.js App Router, params is directly available and does not need awaiting.
-  const slugPath = params.slug.join('/');
+  // Next.js 15 hands route params in as a promise.
+  const { slug } = await params;
+  const slugPath = (slug ?? []).join('/');
   let targetUrl = `${GIVENERGY_API_TARGET_BASE}/${slugPath}`; // Changed to let
   const authToken = request.headers.get('Authorization');
 

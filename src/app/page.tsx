@@ -152,7 +152,7 @@ export default function HomePage() {
             You can do this by clicking the{" "}
             <Settings className="inline-block h-4 w-4 mx-1" /> settings icon in the header.
             <br />
-            Once GivEnergy API Key has been saved, please refresh the page to access your dashboard.
+            Once your GivEnergy API key has been saved, your dashboard will load automatically.
           </AlertDescription>
         </Alert>
       )}

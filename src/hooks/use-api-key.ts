@@ -1,204 +1,308 @@
 "use client"
 
-import { useState, useEffect, useCallback } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import { getDeviceIDs } from "@/lib/givenergy";
+import { clearApiCache } from "@/lib/api-cache";
 import type { GivEnergyIDs } from "@/lib/types";
 
 const API_KEY_STORAGE_KEY = "helios-control-api-key";
 const INVERTER_SERIAL_STORAGE_KEY = "helios-control-inverter-serial";
 const EV_CHARGER_ID_STORAGE_KEY = "helios-control-ev-charger-id";
+const IDENTIFIERS_STORAGE_KEY = "helios-control-identifiers-v1";
 
-export function useApiKey() {
-  const [apiKey, setApiKey] = useState<string | null>(null);
-  const [isLoadingApiKey, setIsLoadingApiKey] = useState(true); // Loading state specifically for API key from localStorage
-  const [deviceIDs, setDeviceIDs] = useState<GivEnergyIDs | null>(null);
-  const [isDeviceIDsLoading, setIsDeviceIDsLoading] = useState(true); // Set to true initially for device IDs load
-  const [deviceIDsError, setDeviceIDsError] = useState<string | null>(null);
-  const [isProcessingNewKey, setIsProcessingNewKey] = useState(false); // For save/import operations
-  const [inverterSerial, setInverterSerial] = useState<string | null>(null);
-  const [evChargerId, setEvChargerId] = useState<string | null>(null);
+/**
+ * Every component shares one store.
+ *
+ * `useApiKey()` is called from the header, dashboard, settings, history,
+ * tariffs, EV charger and timed-charge pages. Each call used to read
+ * localStorage itself and could trigger its own device-discovery request,
+ * meaning a single page load could send the same `/communication-device` and
+ * `/ev-charger` calls several times. Device identifiers are now resolved once
+ * per browser (and persisted), so discovery happens at most once per key.
+ */
 
-  // Effect to load API key and device IDs from local storage on mount
-  useEffect(() => {
-    try {
-      const storedApiKey = localStorage.getItem(API_KEY_STORAGE_KEY);
-      if (storedApiKey) {
-        setApiKey(storedApiKey);
+export interface ApiKeyState {
+  apiKey: string | null;
+  inverterSerial: string | null;
+  evChargerId: string | null;
+  batteryNominalCapacityKWh: number | null;
+  deviceIDs: GivEnergyIDs | null;
+  isLoadingApiKey: boolean;
+  isDeviceIDsLoading: boolean;
+  deviceIDsError: string | null;
+  isProcessingNewKey: boolean;
+}
+
+const SERVER_STATE: ApiKeyState = {
+  apiKey: null,
+  inverterSerial: null,
+  evChargerId: null,
+  batteryNominalCapacityKWh: null,
+  deviceIDs: null,
+  isLoadingApiKey: true,
+  isDeviceIDsLoading: false,
+  deviceIDsError: null,
+  isProcessingNewKey: false,
+};
+
+let state: ApiKeyState = SERVER_STATE;
+let initialized = false;
+let discoveryInFlight: Promise<void> | null = null;
+const listeners = new Set<() => void>();
+
+function getSnapshot(): ApiKeyState {
+  return state;
+}
+
+function getServerSnapshot(): ApiKeyState {
+  return SERVER_STATE;
+}
+
+function subscribe(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+function setState(partial: Partial<ApiKeyState>): void {
+  state = { ...state, ...partial };
+  listeners.forEach((listener) => listener());
+}
+
+function hasStorage(): boolean {
+  return typeof window !== "undefined" && typeof window.localStorage !== "undefined";
+}
+
+function readStoredIdentifiers(): Partial<ApiKeyState> {
+  if (!hasStorage()) return {};
+  try {
+    const blob = window.localStorage.getItem(IDENTIFIERS_STORAGE_KEY);
+    if (blob) {
+      const parsed = JSON.parse(blob) as GivEnergyIDs;
+      if (parsed?.inverterSerial) {
+        return {
+          inverterSerial: parsed.inverterSerial,
+          evChargerId: parsed.evChargerId ?? null,
+          batteryNominalCapacityKWh: parsed.batteryNominalCapacityKWh ?? null,
+        };
       }
-    } catch (error) {
-      console.error("Failed to load API key from localStorage:", error);
-    } finally {
-      setIsLoadingApiKey(false);
     }
+  } catch {
+    // fall through to the legacy keys
+  }
 
+  // Older versions stored the two identifiers separately.
+  try {
+    const serial = window.localStorage.getItem(INVERTER_SERIAL_STORAGE_KEY);
+    const charger = window.localStorage.getItem(EV_CHARGER_ID_STORAGE_KEY);
+    if (serial || charger) {
+      return { inverterSerial: serial, evChargerId: charger };
+    }
+  } catch {
+    /* ignore */
+  }
+  return {};
+}
+
+function persistIdentifiers(ids: GivEnergyIDs): void {
+  if (!hasStorage()) return;
+  try {
+    window.localStorage.setItem(IDENTIFIERS_STORAGE_KEY, JSON.stringify(ids));
+    if (ids.inverterSerial) window.localStorage.setItem(INVERTER_SERIAL_STORAGE_KEY, ids.inverterSerial);
+    else window.localStorage.removeItem(INVERTER_SERIAL_STORAGE_KEY);
+    if (ids.evChargerId) window.localStorage.setItem(EV_CHARGER_ID_STORAGE_KEY, ids.evChargerId);
+    else window.localStorage.removeItem(EV_CHARGER_ID_STORAGE_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
+function forgetIdentifiers(): void {
+  if (!hasStorage()) return;
+  try {
+    window.localStorage.removeItem(IDENTIFIERS_STORAGE_KEY);
+    window.localStorage.removeItem(INVERTER_SERIAL_STORAGE_KEY);
+    window.localStorage.removeItem(EV_CHARGER_ID_STORAGE_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
+function syncDeviceIDsFromState(): void {
+  if (state.inverterSerial) {
+    setState({
+      deviceIDs: {
+        inverterSerial: state.inverterSerial,
+        evChargerId: state.evChargerId,
+        batteryNominalCapacityKWh: state.batteryNominalCapacityKWh,
+      },
+    });
+  }
+}
+
+/**
+ * Resolve the inverter serial / EV charger UUID for a key.
+ *
+ * This is the only place that spends calls on discovery, and callers share a
+ * single in-flight request.
+ */
+export function refreshDeviceIDs(apiKey: string): Promise<void> {
+  if (!apiKey) {
+    setState({ deviceIDs: null, inverterSerial: null, evChargerId: null, batteryNominalCapacityKWh: null, deviceIDsError: null });
+    return Promise.resolve();
+  }
+
+  if (discoveryInFlight) return discoveryInFlight;
+
+  setState({ isDeviceIDsLoading: true, deviceIDsError: null });
+
+  discoveryInFlight = (async () => {
     try {
-      const storedInverterSerial = localStorage.getItem(INVERTER_SERIAL_STORAGE_KEY);
-      const storedEvChargerId = localStorage.getItem(EV_CHARGER_ID_STORAGE_KEY);
-
-      if (storedInverterSerial || storedEvChargerId) {
-        setInverterSerial(storedInverterSerial);
-        setEvChargerId(storedEvChargerId);
-        setDeviceIDs({ inverterSerial: storedInverterSerial, evChargerId: storedEvChargerId });
-        setIsDeviceIDsLoading(false); // Set loading to false if IDs are found in localStorage
-      } else {
-        setIsDeviceIDsLoading(false); // Set loading to false if no IDs are found in localStorage
-      }
-
-    } catch (error) {
-      console.error("Failed to load device IDs from localStorage:", error);
-      setIsDeviceIDsLoading(false); // Set loading to false on error
-    }
-
-  }, []); // Empty dependency array: runs only on mount
-
-  const fetchAndSetDeviceIDs = useCallback(async (currentApiKey: string) => {
-    if (!currentApiKey) {
-      setDeviceIDs(null);
-      setInverterSerial(null);
-      setEvChargerId(null);
-      setDeviceIDsError(null);
-      return;
-    }
-
-    // Only show loading if an API call is about to be made
-    if (!inverterSerial && !evChargerId) {
-       setIsDeviceIDsLoading(true);
-    }
-    setDeviceIDsError(null);
-
-    try {
-      const ids = await getDeviceIDs(currentApiKey);
-      // Update state
-      setDeviceIDs(ids);
-      setInverterSerial(ids?.inverterSerial || null);
-      setEvChargerId(ids?.evChargerId || null);
-
-      // Save to local storage
-      if (ids?.inverterSerial) localStorage.setItem(INVERTER_SERIAL_STORAGE_KEY, ids.inverterSerial);
-      else localStorage.removeItem(INVERTER_SERIAL_STORAGE_KEY);
-      if (ids?.evChargerId) localStorage.setItem(EV_CHARGER_ID_STORAGE_KEY, ids.evChargerId);
-      else localStorage.removeItem(EV_CHARGER_ID_STORAGE_KEY);
-
+      const ids = await getDeviceIDs(apiKey);
+      persistIdentifiers(ids);
+      setState({
+        inverterSerial: ids.inverterSerial ?? null,
+        evChargerId: ids.evChargerId ?? null,
+        batteryNominalCapacityKWh: ids.batteryNominalCapacityKWh ?? null,
+        deviceIDs: ids,
+        deviceIDsError: null,
+      });
     } catch (error: any) {
       console.error("Failed to fetch device IDs:", error);
-      setDeviceIDsError(error.message || "Failed to retrieve device identifiers.");
-      setDeviceIDs(null); // Clear device IDs on fetch error
-      setInverterSerial(null); // Clear state on fetch error
-      setEvChargerId(null); // Clear state on fetch error
-
-      // Also clear from local storage on fetch error to avoid displaying stale data
-      localStorage.removeItem(INVERTER_SERIAL_STORAGE_KEY);
-      localStorage.removeItem(EV_CHARGER_ID_STORAGE_KEY);
-
+      setState({
+        deviceIDsError: error?.message || "Failed to retrieve device identifiers.",
+        deviceIDs: null,
+        inverterSerial: null,
+        evChargerId: null,
+      });
+      forgetIdentifiers();
+      throw error;
     } finally {
-      setIsDeviceIDsLoading(false); // Always set to false after fetch attempt
+      setState({ isDeviceIDsLoading: false });
+      discoveryInFlight = null;
     }
-  }, [inverterSerial, evChargerId]); // Add inverterSerial and evChargerId as dependencies
+  })();
 
-  const saveApiKey = useCallback(async (key: string) => {
-    setIsProcessingNewKey(true);
-    setDeviceIDsError(null);
-    try {
-      localStorage.setItem(API_KEY_STORAGE_KEY, key);
-      setApiKey(key); // This state update might trigger the useEffect below
-      await fetchAndSetDeviceIDs(key); // Explicitly call and await
-    } catch (error: any) {
-      console.error("Failed to save API key or fetch IDs:", error);
-      setDeviceIDsError(error.message || "Error saving API key or fetching identifiers.");
-      throw error; // Re-throw to be caught by ApiKeyForm's handler
-    } finally {
-      setIsProcessingNewKey(false);
-    }
-  }, [fetchAndSetDeviceIDs]);
+  return discoveryInFlight;
+}
 
-  const clearApiKey = useCallback(() => {
-    try {
-      localStorage.removeItem(API_KEY_STORAGE_KEY);
-      setApiKey(null);
-      setDeviceIDs(null);
-      setInverterSerial(null); // Clear state
-      setEvChargerId(null); // Clear state
-      localStorage.removeItem(INVERTER_SERIAL_STORAGE_KEY);
-      localStorage.removeItem(EV_CHARGER_ID_STORAGE_KEY); // Use correct key
- setDeviceIDsError(null);
-    } catch (error) {
-      console.error("Failed to remove API key from localStorage:", error);
+/** Backwards-compatible alias used by the settings UI. */
+export const fetchAndSetDeviceIDs = refreshDeviceIDs;
+
+function initialize(): void {
+  if (initialized) return;
+  initialized = true;
+
+  if (!hasStorage()) {
+    setState({ isLoadingApiKey: false });
+    return;
+  }
+
+  let storedKey: string | null = null;
+  try {
+    storedKey = window.localStorage.getItem(API_KEY_STORAGE_KEY);
+  } catch (error) {
+    console.error("Failed to load API key from localStorage:", error);
+  }
+
+  const identifiers = readStoredIdentifiers();
+
+  setState({
+    apiKey: storedKey,
+    ...identifiers,
+    isLoadingApiKey: false,
+  });
+  syncDeviceIDsFromState();
+
+  // Only discover when this key has never been resolved on this browser.
+  if (storedKey && !identifiers.inverterSerial) {
+    refreshDeviceIDs(storedKey).catch(() => {
+      /* surfaced through deviceIDsError */
+    });
+  }
+}
+
+export async function saveApiKey(key: string): Promise<void> {
+  setState({ isProcessingNewKey: true, deviceIDsError: null });
+  try {
+    if (hasStorage()) window.localStorage.setItem(API_KEY_STORAGE_KEY, key);
+    // Identifiers and cached responses belong to the previous key.
+    clearApiCache();
+    forgetIdentifiers();
+    setState({
+      apiKey: key,
+      inverterSerial: null,
+      evChargerId: null,
+      batteryNominalCapacityKWh: null,
+      deviceIDs: null,
+    });
+    await refreshDeviceIDs(key);
+  } finally {
+    setState({ isProcessingNewKey: false });
+  }
+}
+
+export function clearApiKey(): void {
+  try {
+    if (hasStorage()) window.localStorage.removeItem(API_KEY_STORAGE_KEY);
+  } catch (error) {
+    console.error("Failed to remove API key from localStorage:", error);
+  }
+  clearApiCache();
+  forgetIdentifiers();
+  setState({
+    apiKey: null,
+    inverterSerial: null,
+    evChargerId: null,
+    batteryNominalCapacityKWh: null,
+    deviceIDs: null,
+    deviceIDsError: null,
+  });
+}
+
+export function exportApiKey(): void {
+  if (!state.apiKey) return;
+  const blob = new Blob([JSON.stringify({ apiKey: state.apiKey })], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "helios-control-api-key.json";
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+export async function importApiKey(file: File): Promise<void> {
+  setState({ isProcessingNewKey: true, deviceIDsError: null });
+  try {
+    const text = await file.text();
+    const parsed = JSON.parse(text);
+    if (!parsed?.apiKey || typeof parsed.apiKey !== "string") {
+      throw new Error("Invalid API key file format.");
     }
+    await saveApiKey(parsed.apiKey);
+  } finally {
+    setState({ isProcessingNewKey: false });
+  }
+}
+
+export function useApiKey() {
+  const snapshot = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
+
+  useEffect(() => {
+    initialize();
   }, []);
 
-  const exportApiKey = useCallback(() => {
-    if (!apiKey) return;
-    const blob = new Blob([JSON.stringify({ apiKey })], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "helios-control-api-key.json";
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-  }, [apiKey]);
-
-  const importApiKey = useCallback(async (file: File): Promise<void> => {
-    setIsProcessingNewKey(true);
-    setDeviceIDsError(null);
-    return new Promise<void>(async (resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = async (event) => {
-        try {
-          const result = event.target?.result;
-          if (typeof result === "string") {
-            const parsed = JSON.parse(result);
-            if (parsed.apiKey && typeof parsed.apiKey === "string") {
-              localStorage.setItem(API_KEY_STORAGE_KEY, parsed.apiKey);
-              setApiKey(parsed.apiKey); // This state update might trigger the useEffect below
-              await fetchAndSetDeviceIDs(parsed.apiKey); // Explicitly call and await
-              resolve();
-            } else {
-              reject(new Error("Invalid API key file format."));
-            }
-          } else {
-            reject(new Error("Failed to read file content."));
-          }
-        } catch (error: any) {
-          console.error("Error importing API key or fetching IDs:", error);
-          setDeviceIDsError(error.message || "Error processing API key file during ID fetch.");
-          reject(error);
-        }
-      };
-      reader.onerror = (error) => {
-        console.error("Error reading file:", error);
-        reject(new Error("Could not read the file.\nEnsure the file is a valid JSON export from Helios Control.")); // Provide more helpful error
-      };
-      reader.readAsText(file);
-    }).finally(() => {
-        setIsProcessingNewKey(false);
-    });
-  }, [fetchAndSetDeviceIDs]);
-
-  // Effect to fetch device IDs if API key is available and IDs are not yet loaded
-  useEffect(() => {
-    // Only fetch if API key is available, initial API key load is complete,
-    // not currently processing a new key, and device IDs are not already loaded.
-    if (apiKey && !isLoadingApiKey && !isProcessingNewKey && (!inverterSerial && !evChargerId)) {
-        fetchAndSetDeviceIDs(apiKey);
-    }
-  }, [apiKey, isLoadingApiKey, isProcessingNewKey, inverterSerial, evChargerId, fetchAndSetDeviceIDs]);
-
-
   return {
-    apiKey,
+    ...snapshot,
+    /** Kept for callers that used the older name. */
+    isLoading: snapshot.isLoadingApiKey,
     saveApiKey,
     clearApiKey,
-    isLoadingApiKey, // Export API key loading state
     exportApiKey,
     importApiKey,
-    deviceIDs,
-    isDeviceIDsLoading, // Loading of device IDs specifically (includes initial local storage check and API fetch)
-    deviceIDsError,
-    fetchAndSetDeviceIDs,
-    isProcessingNewKey, // True when saveApiKey or importApiKey is in progress
-    inverterSerial, // Expose locally stored serial
-    evChargerId // Expose locally stored EV charger ID
+    fetchAndSetDeviceIDs: refreshDeviceIDs,
   };
 }

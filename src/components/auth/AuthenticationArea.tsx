@@ -3,8 +3,6 @@
 
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
-import { SettingsSheetContent } from "@/components/settings/SettingsSheetContent";
-import { useAppSettings } from "@/hooks/use-app-settings";
 import { ApiKeyForm } from "@/components/api/ApiKeyForm";
 import { useApiKey } from "@/hooks/use-api-key";
 import { Loader2, ShieldCheck, AlertTriangle, Info } from "lucide-react";
@@ -12,8 +10,6 @@ import { Loader2, ShieldCheck, AlertTriangle, Info } from "lucide-react";
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "@/components/ui/accordion";
 // Note: The AccountCard defined here is specific to this file and different from src/components/account/AccountCard.tsx
 export function AccountCard() {
-  const { isSettingsOpen, setIsSettingsOpen } = useAppSettings();
-
   return (
     <Card>
       <CardHeader>

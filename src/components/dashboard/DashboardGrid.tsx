@@ -1,6 +1,5 @@
 
 "use client";
-import { useState, useEffect } from "react";
 import * as React from "react";
 import { DashboardCard } from "./DashboardCard";
 import { EnergyFlowVisual } from "./EnergyFlowVisual";
@@ -273,11 +272,14 @@ function getBatteryCardDetails(
     const finalDescription = (
       <div className="space-y-0.5">
         {descriptionElements.map((el, index) => {
-            if (React.isValidElement(el) && (el.key?.toString().startsWith("kwh") || el.key?.toString().startsWith("activity") || el.key?.toString().startsWith("time"))) {
+            const elementKey = React.isValidElement(el) ? String(el.key ?? "") : "";
+            if (elementKey.startsWith("kwh") || elementKey.startsWith("activity") || elementKey.startsWith("time")) {
+                const nextElement = descriptionElements[index + 1];
+                const nextKey = React.isValidElement(nextElement) ? String(nextElement.key ?? "") : "";
                 return (
-                    <React.Fragment key={el.key}>
+                    <React.Fragment key={elementKey}>
                         {el}
-                        {index < descriptionElements.length -1 && !descriptionElements[index+1]?.key?.toString().includes("Header") && index !== descriptionElements.length -1 && (el.key?.toString().includes("kwh") || el.key?.toString().includes("activity")) ? " " : ""}
+                        {index < descriptionElements.length - 1 && !nextKey.includes("Header") && (elementKey.includes("kwh") || elementKey.includes("activity")) ? " " : ""}
                     </React.Fragment>
                 );
             }
@@ -413,13 +415,8 @@ function getEVChargerCardDetails(
     
 
 export function DashboardGrid({ apiKey }: DashboardGridProps) {
-  const [showEvChargerCard, setShowEvChargerCard] = useState(true); // State to control EV Charger card visibility and data fetching
-
-  const { data, isLoading, error, evChargersData, evChargerMeterData, refetch, fetchEvChargers } = useGivEnergyData(apiKey, showEvChargerCard);
-
-  useEffect(() => {
-    if (showEvChargerCard && (evChargersData === null || evChargerMeterData === null)) fetchEvChargers();
-  }, [showEvChargerCard, evChargersData, evChargerMeterData, fetchEvChargers]);
+  // Device identifiers come from the shared store, so a refresh is three calls.
+  const { data, isLoading, error, refetch } = useGivEnergyData(apiKey);
 
   if (error && !data) {
     return (
