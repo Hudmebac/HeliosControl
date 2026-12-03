@@ -14,7 +14,12 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { useDataSource, type DataSourceKind } from "@/hooks/use-data-source";
-import { getCommandCentreHealth, CommandCentreError } from "@/lib/command-centre";
+import {
+  getCommandCentreHealth,
+  getGivTcpKeyReport,
+  CommandCentreError,
+  type GivTcpKeyReport,
+} from "@/lib/command-centre";
 
 /**
  * Choose where live data comes from.
@@ -35,6 +40,8 @@ export function DataSourcePanel() {
   }, []);
 
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const [keyReport, setKeyReport] = useState<GivTcpKeyReport | null>(null);
+  const [isCheckingKeys, setIsCheckingKeys] = useState(false);
 
   const handleTest = async () => {
     setIsTesting(true);
@@ -62,6 +69,27 @@ export function DataSourcePanel() {
       });
     } finally {
       setIsTesting(false);
+    }
+  };
+
+  const handleCheckKeys = async () => {
+    setIsCheckingKeys(true);
+    setKeyReport(null);
+    setTestResult(null);
+    try {
+      setKeyReport(
+        await getGivTcpKeyReport({ baseUrl: dataSource.baseUrl, token: dataSource.token })
+      );
+    } catch (error) {
+      setTestResult({
+        ok: false,
+        message:
+          error instanceof CommandCentreError
+            ? error.message
+            : "Could not read GivTCP register names.",
+      });
+    } finally {
+      setIsCheckingKeys(false);
     }
   };
 
@@ -176,6 +204,56 @@ export function DataSourcePanel() {
           )}
           <span className="break-words">{testResult.message}</span>
         </p>
+      )}
+
+      <Button
+        type="button"
+        variant="outline"
+        className="w-full"
+        disabled={isCheckingKeys || !dataSource.baseUrl.trim()}
+        onClick={handleCheckKeys}
+      >
+        {isCheckingKeys ? (
+          <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+        ) : (
+          <Server className="mr-2 h-4 w-4" />
+        )}
+        Check GivTCP register names
+      </Button>
+
+      {keyReport && (
+        <div className="space-y-2 rounded-md border p-3 text-xs">
+          <p className={keyReport.missing.length ? "text-amber-600" : "text-green-600"}>
+            Found {keyReport.foundCount} of {keyReport.expectedCount} names this app reads or
+            writes ({keyReport.availableKeyCount} keys in /readData).
+          </p>
+          {keyReport.missing.length > 0 && (
+            <p className="break-words text-destructive">
+              Missing: {keyReport.missing.join(", ")}. Anything that needs these will fail —
+              reads return empty values and writes are refused.
+            </p>
+          )}
+          {Object.entries(keyReport.found).filter(([expected, hit]) => hit.foundAs !== expected)
+            .length > 0 && (
+            <p className="break-words text-amber-600">
+              Different spelling:{" "}
+              {Object.entries(keyReport.found)
+                .filter(([expected, hit]) => hit.foundAs !== expected)
+                .map(([expected, hit]) => `${expected} → ${hit.foundAs}`)
+                .join(", ")}
+              . Reads work because they ignore case; writes send the name on the left, so they may
+              be refused.
+            </p>
+          )}
+          <details>
+            <summary className="cursor-pointer text-muted-foreground">
+              Show every key /readData returned
+            </summary>
+            <p className="mt-1 break-words text-muted-foreground">
+              {keyReport.availableKeys.join(", ")}
+            </p>
+          </details>
+        </div>
       )}
 
       <div className="rounded-md bg-muted/50 p-3 text-xs text-muted-foreground space-y-1">

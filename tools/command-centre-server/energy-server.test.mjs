@@ -595,3 +595,52 @@ test('battery options are read from GivTCP and writes are refused until enabled'
     server.close();
   }
 });
+
+test('the key report names every register the local code relies on', async () => {
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        result: {
+          // Deliberately the wrong case for one key: reads cope, writes would not.
+          charge_start_time_slot_1: '00:30',
+          Charge_end_time_slot_1: '04:30',
+          Battery_Reserve: 8,
+          Solar_Power: 1200,
+        },
+      })
+    );
+  });
+  const port = await new Promise((resolve) =>
+    server.listen(0, '127.0.0.1', () => resolve(server.address().port))
+  );
+  const energy = await startEnergyServer({
+    port: 0,
+    host: '127.0.0.1',
+    token: TOKEN,
+    mode: 'givtcp',
+    givtcpUrl: `http://127.0.0.1:${port}`,
+    refreshSeconds: 60,
+    log: { warn() {}, log() {} },
+  });
+
+  try {
+    const response = await fetch(`${energy.url}/api/givtcp/keys`, {
+      headers: { Authorization: `Bearer ${TOKEN}` },
+    });
+    assert.equal(response.status, 200);
+    const { data } = await response.json();
+
+    assert.equal(data.expectedCount, 23);
+    assert.equal(data.foundCount, 3);
+    assert.equal(data.found.Battery_Reserve.foundAs, 'Battery_Reserve');
+    // Case difference is reported, not hidden by the case-insensitive read.
+    assert.equal(data.found.Charge_start_time_slot_1.foundAs, 'charge_start_time_slot_1');
+    assert.ok(data.missing.includes('Discharge_Target_SOC'));
+    assert.ok(data.missing.includes('Charge_Target_SOC'));
+    assert.ok(data.availableKeys.includes('Solar_Power'));
+  } finally {
+    await energy.close();
+    server.close();
+  }
+});

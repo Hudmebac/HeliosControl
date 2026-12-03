@@ -201,3 +201,18 @@ Body is a preset (`{ "enabled": true, "slots": [...] }`), the reply is the prese
 as stored. `403` when writes are disabled, `501` without GivTCP, `502` when
 GivTCP refuses. Register names are sent in GivTCP's own casing
 (`Charge_start_time_slot_1`, `Discharge_enable`, …).
+
+## Diagnostics: `GET /api/givtcp/keys`
+
+Answers which register names the service can actually see:
+
+```json
+{ "data": { "expectedCount": 23, "foundCount": 21,
+  "found": { "Charge_start_time_slot_1": { "foundAs": "charge_start_time_slot_1", "value": "00:30" } },
+  "missing": ["Discharge_Target_SOC"], "availableKeyCount": 412, "availableKeys": ["..."] },
+  "source": "givtcp" }
+```
+
+`foundAs` is the key `/readData` actually used. Reads are case-insensitive, writes
+are not, so a `foundAs` that differs from the name is a read that works and a
+write that may be refused. `501` without GivTCP, `502` when `/readData` fails.

@@ -140,3 +140,26 @@ service is reachable on your LAN:
   written as `00:00-00:00`, which is how GivEnergy disables one.
 - With `allowWrites` absent the service answers **403** and says which setting to
   change; nothing is written.
+
+### Check the register names before trusting local reads or writes
+
+```bat
+curl -H "Authorization: Bearer <token>" http://127.0.0.1:8484/api/givtcp/keys
+```
+
+Reads the inverter through GivTCP once and reports, for all 23 register names the
+service uses (charge and discharge slots 1-3, both enable flags, and the three
+battery options):
+
+- `foundCount` / `expectedCount` - how many it found.
+- `found` - each name and the exact key `/readData` used (e.g. `foundAs`).
+- `missing` - names GivTCP does not return; anything needing these fails.
+- `availableKeys` - every key `/readData` returned, so the right names can be
+  matched up by eye.
+
+A name reported under a different spelling is the important case: reads ignore
+case and still work, but a write sends the name as written here, so it can be
+refused. Send me `found` and `availableKeys` and the mapping can be corrected.
+
+In Helios Control the same check is Settings -> Data Source -> **Check GivTCP
+register names**.

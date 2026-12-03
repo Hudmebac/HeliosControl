@@ -1,4 +1,4 @@
-From 2ec40289e5d7ff58e19500891819475c05c8afd1 Mon Sep 17 00:00:00 2001
+From f39ce7d91d27057c59037da1ab2acde40d2f6e6e Mon Sep 17 00:00:00 2001
 From: heliosheggie <heliosheggie@gmail.com>
 Date: Thu, 3 Dec 2026 20:49:48 +0000
 Subject: [PATCH] feat(energy): add the Energy side tab and the local energy
@@ -25,7 +25,7 @@ file with ES module syntax warns on every boot.
 Generated with Codebuff 🤖
 Co-Authored-By: Codebuff <noreply@codebuff.com>
 ---
- src/main/energy-server.mjs      | 1137 +++++++++++++++++++++++++++++++
+ src/main/energy-server.mjs      | 1211 +++++++++++++++++++++++++++++++
  src/main/energy-view.html       |  378 ++++++++++
  src/main/ipc.js                 |    8 +
  src/main/main.js                |   84 +++
@@ -33,18 +33,18 @@ Co-Authored-By: Codebuff <noreply@codebuff.com>
  src/renderer/index.html         |    1 +
  src/renderer/js/api.js          |    3 +
  src/renderer/js/app.js          |    3 +
- src/renderer/js/views/energy.js |   78 +++
- 9 files changed, 1695 insertions(+)
+ src/renderer/js/views/energy.js |   78 ++
+ 9 files changed, 1769 insertions(+)
  create mode 100644 src/main/energy-server.mjs
  create mode 100644 src/main/energy-view.html
  create mode 100644 src/renderer/js/views/energy.js
 
 diff --git a/src/main/energy-server.mjs b/src/main/energy-server.mjs
 new file mode 100644
-index 0000000..9d82ace
+index 0000000..2c064f2
 --- /dev/null
 +++ b/src/main/energy-server.mjs
-@@ -0,0 +1,1137 @@
+@@ -0,0 +1,1211 @@
 +#!/usr/bin/env node
 +import * as nodeFs from 'node:fs/promises';
 +/**
@@ -349,6 +349,61 @@ index 0000000..9d82ace
 +}
 +
 +/** Battery options as GivTCP reports them; the same three keys it can write. */
++/** Every GivTCP name the local code reads or writes. */
++function expectedGivTcpKeys() {
++  const keys = [];
++  for (const kind of ['Charge', 'Discharge']) {
++    for (const slot of [1, 2, 3]) {
++      keys.push(
++        `${kind}_start_time_slot_${slot}`,
++        `${kind}_end_time_slot_${slot}`,
++        `${kind}_target_soc_${slot}`
++      );
++    }
++    keys.push(`${kind}_enable`);
++  }
++  keys.push('Battery_Reserve', 'Charge_Target_SOC', 'Discharge_Target_SOC');
++  return keys;
++}
++
++/** The exact key /readData used for a name, so casing differences are visible. */
++function findEntry(result, name) {
++  const target = String(name).toLowerCase();
++  for (const [key, value] of Object.entries(result ?? {})) {
++    if (key.toLowerCase() === target) return { key, value };
++  }
++  return null;
++}
++
++/**
++ * Which of the names this service depends on exist in /readData.
++ *
++ * Reads use aliases and ignore case; writes need GivTCP's own casing, so a key
++ * reported under a different name than expected is a read that works and a write
++ * that will not.
++ */
++function describeGivTcpKeys(result) {
++  const expected = expectedGivTcpKeys();
++  const found = {};
++  const missing = [];
++
++  for (const name of expected) {
++    const entry = findEntry(result, name);
++    if (entry) found[name] = { foundAs: entry.key, value: entry.value };
++    else missing.push(name);
++  }
++
++  const available = Object.keys(result ?? {}).sort();
++  return {
++    expectedCount: expected.length,
++    foundCount: Object.keys(found).length,
++    found,
++    missing,
++    availableKeyCount: available.length,
++    availableKeys: available.slice(0, 400),
++  };
++}
++
 +function batteryOptionsFromGivTcp(result) {
 +  return {
 +    reservePercent: clampPercent(
@@ -432,6 +487,10 @@ index 0000000..9d82ace
 +
 +  return {
 +    source: 'givtcp',
++    async describeKeys() {
++      const body = await fetchReadData();
++      return describeGivTcpKeys(body?.result ?? body);
++    },
 +    async readBatteryOptions() {
 +      const body = await fetchReadData();
 +      return batteryOptionsFromGivTcp(body?.result ?? body);
@@ -940,6 +999,21 @@ index 0000000..9d82ace
 +
 +    if (pathname === '/api/health') {
 +      sendJson(res, 200, health());
++      return;
++    }
++
++    if (pathname === '/api/givtcp/keys') {
++      if (typeof source.describeKeys !== 'function') {
++        sendJson(res, 501, {
++          error: 'No GivTCP to inspect (settings.energy.givtcpUrl); Modbus exposes far fewer registers.',
++        });
++        return;
++      }
++      try {
++        sendJson(res, 200, { data: await source.describeKeys(), source: source.source });
++      } catch (error) {
++        sendJson(res, 502, { error: 'Could not read /readData from GivTCP.', detail: String(error?.message ?? error) });
++      }
 +      return;
 +    }
 +

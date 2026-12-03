@@ -161,6 +161,28 @@ export async function getLocalPreset(
   return data;
 }
 
+export interface GivTcpKeyReport {
+  expectedCount: number;
+  foundCount: number;
+  found: Record<string, { foundAs: string; value: unknown }>;
+  missing: string[];
+  availableKeyCount: number;
+  availableKeys: string[];
+}
+
+/** Which register names this service finds in GivTCP's /readData. */
+export async function getGivTcpKeyReport(
+  config: CommandCentreConfig
+): Promise<GivTcpKeyReport> {
+  const { status, ok, body } = await requestRaw(config, "/api/givtcp/keys");
+  if (!ok) throw describeFailure(status, body);
+  const data = (body as { data?: GivTcpKeyReport } | null)?.data;
+  if (!data || !Array.isArray(data.missing)) {
+    throw new CommandCentreError("Command Centre replied without a key report.");
+  }
+  return data;
+}
+
 export interface BatteryOptions {
   reservePercent: number;
   chargeTargetPercent: number;

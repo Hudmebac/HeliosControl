@@ -302,6 +302,61 @@ function clampPercent(value, fallback = 0) {
 }
 
 /** Battery options as GivTCP reports them; the same three keys it can write. */
+/** Every GivTCP name the local code reads or writes. */
+function expectedGivTcpKeys() {
+  const keys = [];
+  for (const kind of ['Charge', 'Discharge']) {
+    for (const slot of [1, 2, 3]) {
+      keys.push(
+        `${kind}_start_time_slot_${slot}`,
+        `${kind}_end_time_slot_${slot}`,
+        `${kind}_target_soc_${slot}`
+      );
+    }
+    keys.push(`${kind}_enable`);
+  }
+  keys.push('Battery_Reserve', 'Charge_Target_SOC', 'Discharge_Target_SOC');
+  return keys;
+}
+
+/** The exact key /readData used for a name, so casing differences are visible. */
+function findEntry(result, name) {
+  const target = String(name).toLowerCase();
+  for (const [key, value] of Object.entries(result ?? {})) {
+    if (key.toLowerCase() === target) return { key, value };
+  }
+  return null;
+}
+
+/**
+ * Which of the names this service depends on exist in /readData.
+ *
+ * Reads use aliases and ignore case; writes need GivTCP's own casing, so a key
+ * reported under a different name than expected is a read that works and a write
+ * that will not.
+ */
+function describeGivTcpKeys(result) {
+  const expected = expectedGivTcpKeys();
+  const found = {};
+  const missing = [];
+
+  for (const name of expected) {
+    const entry = findEntry(result, name);
+    if (entry) found[name] = { foundAs: entry.key, value: entry.value };
+    else missing.push(name);
+  }
+
+  const available = Object.keys(result ?? {}).sort();
+  return {
+    expectedCount: expected.length,
+    foundCount: Object.keys(found).length,
+    found,
+    missing,
+    availableKeyCount: available.length,
+    availableKeys: available.slice(0, 400),
+  };
+}
+
 function batteryOptionsFromGivTcp(result) {
   return {
     reservePercent: clampPercent(
@@ -385,6 +440,10 @@ function createGivTcpSource(settings) {
 
   return {
     source: 'givtcp',
+    async describeKeys() {
+      const body = await fetchReadData();
+      return describeGivTcpKeys(body?.result ?? body);
+    },
     async readBatteryOptions() {
       const body = await fetchReadData();
       return batteryOptionsFromGivTcp(body?.result ?? body);
@@ -893,6 +952,21 @@ export function createEnergyServer(config = {}) {
 
     if (pathname === '/api/health') {
       sendJson(res, 200, health());
+      return;
+    }
+
+    if (pathname === '/api/givtcp/keys') {
+      if (typeof source.describeKeys !== 'function') {
+        sendJson(res, 501, {
+          error: 'No GivTCP to inspect (settings.energy.givtcpUrl); Modbus exposes far fewer registers.',
+        });
+        return;
+      }
+      try {
+        sendJson(res, 200, { data: await source.describeKeys(), source: source.source });
+      } catch (error) {
+        sendJson(res, 502, { error: 'Could not read /readData from GivTCP.', detail: String(error?.message ?? error) });
+      }
       return;
     }
 
