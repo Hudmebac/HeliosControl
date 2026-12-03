@@ -102,6 +102,33 @@ export function isUsingCommandCentre(current: DataSourceSettings): boolean {
   return current.kind === "command-centre" && current.baseUrl.trim().length > 0;
 }
 
+/** True when there is a local service to fall back to. */
+export function hasCommandCentreAddress(current: DataSourceSettings): boolean {
+  return current.baseUrl.trim().length > 0;
+}
+
+/**
+ * Where a read should actually come from.
+ *
+ * Command Centre on the home PC reads the inverter locally, so it costs nothing
+ * against the monthly cloud allowance. Once that allowance is spent the app is
+ * forced onto it whenever an address is configured, even when the cloud API is
+ * the selected source: a dashboard of live numbers beats an error, and the
+ * banner says where the numbers came from.
+ */
+export function resolveReadSource(
+  current: DataSourceSettings,
+  options: { budgetExhausted?: boolean } = {}
+): { kind: DataSourceKind; forcedLocal: boolean } {
+  if (isUsingCommandCentre(current)) {
+    return { kind: "command-centre", forcedLocal: false };
+  }
+  if (options.budgetExhausted && hasCommandCentreAddress(current)) {
+    return { kind: "command-centre", forcedLocal: true };
+  }
+  return { kind: "cloud", forcedLocal: false };
+}
+
 export function useDataSource() {
   const current = useSyncExternalStore(subscribeDataSource, getDataSourceSnapshot, getServerSnapshot);
   return {

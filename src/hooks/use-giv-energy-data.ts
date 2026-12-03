@@ -16,7 +16,11 @@ import {
   type CommandCentreSnapshot,
   type StaleReading,
 } from "@/lib/command-centre";
-import { useDataSource, isUsingCommandCentre } from "@/hooks/use-data-source";
+import {
+  useDataSource,
+  resolveReadSource,
+  hasCommandCentreAddress,
+} from "@/hooks/use-data-source";
 
 const HIGH_CONSUMPTION_THRESHOLD = 2.5; // kW from grid
 const HIGH_CONSUMPTION_ALERT_COOLDOWN_MS = 30 * 60 * 1000;
@@ -39,6 +43,9 @@ export function useGivEnergyData(apiKey: string | null) {
   // Distinct from `error`: the allowance being spent is a known state the
   // dashboard explains, not a failure it reports.
   const [allowanceSpent, setAllowanceSpent] = useState(false);
+  // True when the readings on screen come from Command Centre only because the
+  // cloud allowance is spent, so the dashboard can say where they came from.
+  const [forcedLocal, setForcedLocal] = useState(false);
   const { usage: apiUsage } = useApiUsage();
   const { toast } = useToast();
   const { refreshInterval, isSettingsLoaded } = useAppSettings();
@@ -46,10 +53,15 @@ export function useGivEnergyData(apiKey: string | null) {
   const lastHighConsumptionAlert = useRef<number>(0);
   const manualRefreshRef = useRef<(() => void) | null>(null);
   const { dataSource } = useDataSource();
-  const fromCommandCentre = isUsingCommandCentre(dataSource);
+  const readSource = resolveReadSource(dataSource, { budgetExhausted: apiUsage.exhausted });
+  const viaLocal = readSource.kind === 'command-centre';
 
   const runCycle = useCallback(async (isManualRefresh: boolean = false) => {
-    const viaCommandCentre = isUsingCommandCentre(dataSource);
+    // Cloud while it can answer; the local service once the allowance is gone.
+    const source = resolveReadSource(dataSource, {
+      budgetExhausted: apiUsage.exhausted || isBudgetExhausted(),
+    });
+    const viaCommandCentre = source.kind === 'command-centre';
 
     if (!viaCommandCentre) {
       if (!apiKey) {
@@ -69,15 +81,33 @@ export function useGivEnergyData(apiKey: string | null) {
     try {
       // Command Centre is local, so a refresh costs nothing against the
       // GivEnergy allowance and needs no identifiers here.
-      const newData = viaCommandCentre
-        ? await getCommandCentreSnapshot({ baseUrl: dataSource.baseUrl, token: dataSource.token })
-        : await getLiveSnapshot(
-            apiKey!,
-            { inverterSerial, evChargerId, batteryNominalCapacityKWh },
-            { force: isManualRefresh }
-          );
+      const readLocal = () =>
+        getCommandCentreSnapshot({ baseUrl: dataSource.baseUrl, token: dataSource.token });
+
+      let usedLocal = viaCommandCentre;
+      let newData: RealTimeData;
+      try {
+        newData = usedLocal
+          ? await readLocal()
+          : await getLiveSnapshot(
+              apiKey!,
+              { inverterSerial, evChargerId, batteryNominalCapacityKWh },
+              { force: isManualRefresh }
+            );
+      } catch (e) {
+        // The allowance can run out between polls. When there is a local service
+        // to ask, ask it rather than leaving the dashboard on an error.
+        if (e instanceof ApiBudgetExceededError && hasCommandCentreAddress(dataSource)) {
+          newData = await readLocal();
+          usedLocal = true;
+        } else {
+          throw e;
+        }
+      }
+
       setData(newData);
       setAllowanceSpent(false);
+      setForcedLocal(source.forcedLocal || (usedLocal && !viaCommandCentre));
 
       // A stale reading still comes back as data; say so rather than passing it
       // off as a fresh one.
@@ -146,7 +176,7 @@ export function useGivEnergyData(apiKey: string | null) {
 
     // Cloud mode needs a key and the discovered identifiers; Command Centre
     // supplies the data itself.
-    if (!fromCommandCentre) {
+    if (!viaLocal) {
       if (!apiKey) {
         setData(null);
         setIsLoading(false);
@@ -179,7 +209,7 @@ export function useGivEnergyData(apiKey: string | null) {
     // Recomputed each cycle so the cadence tightens as the allowance is spent.
     const nextIntervalMs = () => {
       // Local readings cost nothing, so no need to stretch for the allowance.
-      if (fromCommandCentre) return refreshInterval * 1000;
+      if (viaLocal) return refreshInterval * 1000;
       const sustainable = suggestedRefreshIntervalSec();
       const seconds = Math.max(
         refreshInterval,
@@ -191,8 +221,9 @@ export function useGivEnergyData(apiKey: string | null) {
     const scheduleNext = () => {
       clearTimer();
       if (cancelled || document.visibilityState !== 'visible') return;
-      // The monthly allowance only applies to cloud calls.
-      if (!fromCommandCentre && isBudgetExhausted()) return;
+      // The monthly allowance only applies to cloud calls, and an exhausted
+      // allowance must not stop polling while a local service can answer.
+      if (!viaLocal && isBudgetExhausted() && !hasCommandCentreAddress(dataSource)) return;
       timer = setTimeout(tick, nextIntervalMs());
     };
 
@@ -247,7 +278,7 @@ export function useGivEnergyData(apiKey: string | null) {
       document.removeEventListener('visibilitychange', onVisibilityChange);
       appEventBus.off(REFRESH_DASHBOARD_EVENT, manual);
     };
-  }, [apiKey, isLoadingApiKey, inverterSerial, evChargerId, batteryNominalCapacityKWh, fromCommandCentre, refreshInterval, isSettingsLoaded, runCycle, apiUsage.exhausted]);
+  }, [apiKey, isLoadingApiKey, inverterSerial, evChargerId, batteryNominalCapacityKWh, viaLocal, refreshInterval, isSettingsLoaded, runCycle, apiUsage.exhausted]);
 
   const refetch = useCallback(() => {
     if (manualRefreshRef.current) {
@@ -257,5 +288,5 @@ export function useGivEnergyData(apiKey: string | null) {
     }
   }, []);
 
-  return { data, isLoading, error, refetch, stale, allowanceSpent };
+  return { data, isLoading, error, refetch, stale, allowanceSpent, forcedLocal };
 }
