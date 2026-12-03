@@ -25,6 +25,7 @@ import {
 
 const HIGH_CONSUMPTION_THRESHOLD = 2.5; // kW from grid
 const HIGH_CONSUMPTION_ALERT_COOLDOWN_MS = 30 * 60 * 1000;
+const FALLBACK_NOTICE_COOLDOWN_MS = 5 * 60 * 1000;
 
 /**
  * Dashboard data.
@@ -53,6 +54,8 @@ export function useGivEnergyData(apiKey: string | null) {
   const { refreshInterval, isSettingsLoaded } = useAppSettings();
   const { inverterSerial, evChargerId, batteryNominalCapacityKWh, isLoadingApiKey } = useApiKey();
   const lastHighConsumptionAlert = useRef<number>(0);
+  // The cloud failing is not worth a toast on every poll.
+  const lastFallbackNotice = useRef<number>(0);
   const manualRefreshRef = useRef<(() => void) | null>(null);
   const { dataSource } = useDataSource();
   const readSource = resolveReadSource(dataSource, {
@@ -104,12 +107,34 @@ export function useGivEnergyData(apiKey: string | null) {
               { force: isManualRefresh }
             );
       } catch (e) {
-        // The allowance can run out between polls. When there is a local service
-        // to ask, ask it rather than leaving the dashboard on an error.
-        if (e instanceof ApiBudgetExceededError && hasCommandCentreAddress(dataSource)) {
+        const localAvailable = !usedLocal && hasCommandCentreAddress(dataSource);
+
+        if (e instanceof ApiBudgetExceededError && localAvailable) {
+          // The allowance can run out between polls. When there is a local
+          // service to ask, ask it rather than leaving the dashboard on an error.
           newData = await readLocal();
           usedLocal = true;
           fallbackReason = e.reason;
+        } else if (localAvailable && apiKey) {
+          // Any other refusal - a bad or expired key, a 404, the network - is
+          // still no reason to show nothing when the inverter is reachable.
+          try {
+            newData = await readLocal();
+            usedLocal = true;
+            fallbackReason = 'unavailable';
+            const now = Date.now();
+            if (now - lastFallbackNotice.current > FALLBACK_NOTICE_COOLDOWN_MS) {
+              lastFallbackNotice.current = now;
+              toast({
+                title: "Using local readings",
+                description: "The GivEnergy API did not answer, so these values come from Command Centre.",
+              });
+            }
+          } catch {
+            // The local service failed too; report the cloud error, which is
+            // the one the user can act on.
+            throw e;
+          }
         } else {
           throw e;
         }

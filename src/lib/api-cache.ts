@@ -20,7 +20,8 @@
 import { isBudgetExhausted, startApiUsagePolling } from './api-usage';
 
 /** Why the cloud refused a read: the allowance is gone, or GivEnergy is throttling. */
-export type CloudRefusalReason = 'allowance' | 'rate-limited';
+// `unavailable` covers every other cloud failure: a bad key, a 404, the network.
+export type CloudRefusalReason = 'allowance' | 'rate-limited' | 'unavailable';
 
 export class ApiBudgetExceededError extends Error {
   readonly reason: CloudRefusalReason;

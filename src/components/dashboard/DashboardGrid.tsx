@@ -575,7 +575,9 @@ export function DashboardGrid({ apiKey }: DashboardGridProps) {
             <AlertDescription>
               {forcedReason === 'allowance'
                 ? 'The monthly GivEnergy allowance is spent, so these readings come from the local service on your home PC instead of the cloud. Commands still go to the cloud and keep working.'
-                : 'GivEnergy is throttling the cloud API right now, so these readings come from the local service on your home PC. Cloud readings resume on their own.'}
+                : forcedReason === 'rate-limited'
+                  ? 'GivEnergy is throttling the cloud API right now, so these readings come from the local service on your home PC. Cloud readings resume on their own.'
+                  : 'The GivEnergy API is not answering, so these readings come from the local service on your home PC. Cloud readings resume on their own.'}
             </AlertDescription>
           </Alert>
         </div>
