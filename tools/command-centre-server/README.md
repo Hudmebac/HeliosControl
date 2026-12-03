@@ -39,8 +39,18 @@ http://192.168.1.10:8484/view?token=<token>
 ```
 
 The page stores the token and strips it from the address bar, so reloading does
-not need it again. For the Command Centre side tab, point a `BrowserView` at that
-URL — no node integration, and no CSP changes to the renderer:
+not need it again.
+
+Without touching Command Centre at all, **`Open Energy View.bat <token>`** opens
+it as a frameless app window (Edge `--app`, falling back to the default browser):
+
+```bat
+"Open Energy View.bat" <token>
+"Open Energy View.bat" <token> 192.168.1.10:8484
+```
+
+For the proper side tab, point a `BrowserView` at the same URL — no node
+integration, and no CSP changes to the renderer:
 
 ```js
 const view = new BrowserView({
