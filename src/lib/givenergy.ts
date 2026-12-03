@@ -23,6 +23,11 @@ import type {
   EnergyFlowTypeID,
 } from "@/lib/types";
 import { cachedFetch, ApiBudgetExceededError } from "@/lib/api-cache";
+import {
+  noteCloudRateLimit,
+  isCloudRateLimited,
+  cloudRateLimitRemainingSeconds,
+} from "@/lib/cloud-cooldown";
 import { format, parseISO } from 'date-fns';
 
 
@@ -79,6 +84,13 @@ export async function _fetchGivEnergyAPI<T>(
     skipCache: !!(suppress && suppress.length > 0),
     request: async () => {
       try {
+        // A rate-limited key stays rate-limited for a minute: asking again only
+        // lengthens it, so hold reads back. Commands still go out — refusing a
+        // charge locally would be worse than one extra request.
+        if (method === 'GET' && isCloudRateLimited()) {
+          throw new ApiBudgetExceededError('rate-limited', cloudRateLimitRemainingSeconds());
+        }
+
         const response = await fetch(fetchUrl, {
           ...options,
           method,
@@ -102,10 +114,19 @@ export async function _fetchGivEnergyAPI<T>(
             } catch {
               refusal = null;
             }
+            // The proxy's own refusal carries the shared tally (and says
+            // "allowance"); a throttle carries neither.
             const fromAllowance =
               !!refusal &&
-              (typeof refusal.budget === 'number' || typeof refusal.total === 'number');
-            throw new ApiBudgetExceededError(fromAllowance ? 'allowance' : 'rate-limited');
+              (typeof refusal.budget === 'number' ||
+                typeof refusal.total === 'number' ||
+                /allowance/i.test(String(refusal.error ?? refusal.message ?? '')));
+            if (!fromAllowance) {
+              const header = Number(response.headers.get('retry-after'));
+              noteCloudRateLimit(Number.isFinite(header) && header > 0 ? header * 1000 : undefined);
+              throw new ApiBudgetExceededError('rate-limited', cloudRateLimitRemainingSeconds());
+            }
+            throw new ApiBudgetExceededError('allowance');
           }
 
           let errorBody: any = {};

@@ -118,15 +118,19 @@ export function hasCommandCentreAddress(current: DataSourceSettings): boolean {
  */
 export function resolveReadSource(
   current: DataSourceSettings,
-  options: { budgetExhausted?: boolean } = {}
-): { kind: DataSourceKind; forcedLocal: boolean } {
+  options: { budgetExhausted?: boolean; rateLimited?: boolean } = {}
+): { kind: DataSourceKind; forcedLocal: boolean; reason: "allowance" | "rate-limited" | null } {
   if (isUsingCommandCentre(current)) {
-    return { kind: "command-centre", forcedLocal: false };
+    return { kind: "command-centre", forcedLocal: false, reason: null };
   }
   if (options.budgetExhausted && hasCommandCentreAddress(current)) {
-    return { kind: "command-centre", forcedLocal: true };
+    return { kind: "command-centre", forcedLocal: true, reason: "allowance" };
   }
-  return { kind: "cloud", forcedLocal: false };
+  if (options.rateLimited && hasCommandCentreAddress(current)) {
+    // GivEnergy throttled this key: stop asking, read the inverter locally.
+    return { kind: "command-centre", forcedLocal: true, reason: "rate-limited" };
+  }
+  return { kind: "cloud", forcedLocal: false, reason: null };
 }
 
 export function useDataSource() {

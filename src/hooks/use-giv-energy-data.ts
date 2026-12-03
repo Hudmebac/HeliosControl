@@ -9,6 +9,7 @@ import { useApiKey } from "@/hooks/use-api-key";
 import { appEventBus, REFRESH_DASHBOARD_EVENT, DATA_FETCH_COMPLETED_EVENT } from "@/lib/event-bus";
 import { ApiBudgetExceededError, type CloudRefusalReason } from "@/lib/api-cache";
 import { isBudgetExhausted, suggestedRefreshIntervalSec } from "@/lib/api-usage";
+import { isCloudRateLimited } from "@/lib/cloud-cooldown";
 import { useApiUsage } from "@/hooks/use-api-usage";
 import {
   getCommandCentreSnapshot,
@@ -54,13 +55,17 @@ export function useGivEnergyData(apiKey: string | null) {
   const lastHighConsumptionAlert = useRef<number>(0);
   const manualRefreshRef = useRef<(() => void) | null>(null);
   const { dataSource } = useDataSource();
-  const readSource = resolveReadSource(dataSource, { budgetExhausted: apiUsage.exhausted });
+  const readSource = resolveReadSource(dataSource, {
+    budgetExhausted: apiUsage.exhausted,
+    rateLimited: isCloudRateLimited(),
+  });
   const viaLocal = readSource.kind === 'command-centre';
 
   const runCycle = useCallback(async (isManualRefresh: boolean = false) => {
     // Cloud while it can answer; the local service once the allowance is gone.
     const source = resolveReadSource(dataSource, {
       budgetExhausted: apiUsage.exhausted || isBudgetExhausted(),
+      rateLimited: isCloudRateLimited(),
     });
     const viaCommandCentre = source.kind === 'command-centre';
 
@@ -111,11 +116,7 @@ export function useGivEnergyData(apiKey: string | null) {
       setData(newData);
       setAllowanceSpent(false);
       setForcedReason(
-        source.forcedLocal
-          ? 'allowance'
-          : usedLocal && !viaCommandCentre
-            ? fallbackReason ?? 'allowance'
-            : null
+        source.reason ?? (usedLocal && !viaCommandCentre ? fallbackReason ?? 'allowance' : null)
       );
 
       // A stale reading still comes back as data; say so rather than passing it

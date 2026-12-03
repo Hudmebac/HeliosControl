@@ -25,11 +25,13 @@ export type CloudRefusalReason = 'allowance' | 'rate-limited';
 export class ApiBudgetExceededError extends Error {
   readonly reason: CloudRefusalReason;
 
-  constructor(reason: CloudRefusalReason = 'allowance') {
+  constructor(reason: CloudRefusalReason = 'allowance', retryAfterSeconds?: number) {
     super(
       reason === 'allowance'
         ? 'Monthly GivEnergy API allowance used up. Automatic refreshing is paused — raise the allowance in Settings or reset the counter once GivEnergy\'s quota renews.'
-        : 'GivEnergy is rate-limiting the cloud API right now. Readings will resume from the cloud once it lets up.'
+        : `GivEnergy is rate-limiting this API key (HTTP 429). Cloud reads are paused for about ${
+            retryAfterSeconds && retryAfterSeconds > 0 ? retryAfterSeconds : 60
+          }s; readings that Command Centre can serve keep working.`
     );
     this.name = 'ApiBudgetExceededError';
     this.reason = reason;

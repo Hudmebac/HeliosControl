@@ -35,7 +35,7 @@ async function transpile(dir, name) {
 
 async function loadGivEnergy() {
   const dir = await fs.mkdtemp(path.join(TESTS_DIR, '.tmp-givenergy-'));
-  for (const name of ['api-usage-core', 'api-usage', 'api-cache', 'givenergy']) {
+  for (const name of ['api-usage-core', 'api-usage', 'api-cache', 'cloud-cooldown', 'givenergy']) {
     await transpile(dir, name);
   }
   const module = await import(pathToFileURL(path.join(dir, 'givenergy.mjs')).href);
@@ -101,6 +101,64 @@ test('other failures are still reported as they are', async () => {
         return true;
       }
     );
+  } finally {
+    globalThis.fetch = originalFetch;
+    console.error = originalError;
+  }
+});
+
+test('a throttled key is remembered, and only reads stop asking', async () => {
+  const givenergy = await loadGivEnergy();
+
+  const originalFetch = globalThis.fetch;
+  const originalError = console.error;
+  let calls = 0;
+
+  globalThis.fetch = async (url) => {
+    calls += 1;
+    if (String(url).includes('/api/api-usage')) {
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    // GivEnergy's own throttle: a bare 429, no tally in the body.
+    return new Response(
+      JSON.stringify({ error: 'GivEnergy rate-limited this key (HTTP 429). Wait a minute, then refresh.' }),
+      { status: 429, headers: { 'content-type': 'application/json', 'retry-after': '30' } }
+    );
+  };
+  console.error = () => {};
+
+  try {
+    await assert.rejects(
+      givenergy._fetchGivEnergyAPI('KEY', '/inverter/FA2411G150/system-data/latest'),
+      (error) => {
+        assert.equal(error.name, 'ApiBudgetExceededError');
+        assert.equal(error.reason, 'rate-limited', 'a bare 429 is a throttle, not the allowance');
+        assert.match(error.message, /rate-limiting this API key/);
+        assert.match(error.message, /Command Centre/);
+        return true;
+      }
+    );
+
+    const afterRefusal = calls;
+
+    // The cool-down is remembered: the next read is refused without a request.
+    await assert.rejects(
+      givenergy._fetchGivEnergyAPI('KEY', '/inverter/FA2411G150/meter-data/latest'),
+      (error) => {
+        assert.equal(error.reason, 'rate-limited');
+        return true;
+      }
+    );
+    assert.equal(calls, afterRefusal, 'a read during the cool-down must not hit the network');
+
+    // A command still goes out: refusing a charge locally would be worse.
+    await assert.rejects(
+      givenergy._fetchGivEnergyAPI('KEY', '/inverter/FA2411G150/commands/set-charge', {
+        method: 'POST',
+        body: JSON.stringify({}),
+      })
+    );
+    assert.ok(calls > afterRefusal, 'commands are not held back by the cool-down');
   } finally {
     globalThis.fetch = originalFetch;
     console.error = originalError;
