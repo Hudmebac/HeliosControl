@@ -63,6 +63,8 @@ interface RawResponse {
   status: number;
   ok: boolean;
   body: unknown;
+  /** The URL that was requested, so a 404 can say which one. */
+  url: string;
 }
 
 /** One request, with the status kept so callers can interpret a 503. */
@@ -123,10 +125,10 @@ async function requestRaw(
     );
   }
 
-  return { status: response.status, ok: response.ok, body };
+  return { status: response.status, ok: response.ok, body, url };
 }
 
-function describeFailure(status: number, body: unknown): CommandCentreError {
+function describeFailure(status: number, body: unknown, url?: string): CommandCentreError {
   const record = body as { error?: unknown; message?: unknown } | null;
   const detail =
     typeof record?.error === "string"
@@ -135,8 +137,16 @@ function describeFailure(status: number, body: unknown): CommandCentreError {
         ? record.message
         : "";
 
+  const where = url ? ` for ${url}` : "";
+  // A 404 is nearly always one of three things, and they are worth naming
+  // because the message alone cannot tell them apart.
+  const hint =
+    status === 404
+      ? " That endpoint is missing: the service may predate it (re-apply the energy-tab patch and restart), the address may already include /api, or something other than Command Centre is answering on that port."
+      : "";
+
   return new CommandCentreError(
-    `Command Centre returned ${status}${detail ? `: ${detail}` : ""}.`
+    `Command Centre returned ${status}${where}${detail ? `: ${detail}` : ""}.${hint}`
   );
 }
 
@@ -151,8 +161,8 @@ export async function getLocalPreset(
   config: CommandCentreConfig,
   presetId: InverterPresetId
 ): Promise<PresetSettings> {
-  const { status, ok, body } = await requestRaw(config, `/api/presets/${presetId}`);
-  if (!ok) throw describeFailure(status, body);
+  const { status, ok, body, url } = await requestRaw(config, `/api/presets/${presetId}`);
+  if (!ok) throw describeFailure(status, body, url);
 
   const data = (body as { data?: PresetSettings } | null)?.data;
   if (!data || typeof data.enabled !== "boolean" || !Array.isArray(data.slots)) {
@@ -177,8 +187,8 @@ export interface GivTcpKeyReport {
 export async function getGivTcpKeyReport(
   config: CommandCentreConfig
 ): Promise<GivTcpKeyReport> {
-  const { status, ok, body } = await requestRaw(config, "/api/givtcp/keys");
-  if (!ok) throw describeFailure(status, body);
+  const { status, ok, body, url } = await requestRaw(config, "/api/givtcp/keys");
+  if (!ok) throw describeFailure(status, body, url);
   const data = (body as { data?: GivTcpKeyReport } | null)?.data;
   if (!data || !Array.isArray(data.missing)) {
     throw new CommandCentreError("Command Centre replied without a key report.");
@@ -206,19 +216,19 @@ export async function saveLocalPreset(
   presetId: InverterPresetId,
   settings: PresetSettings
 ): Promise<PresetSettings> {
-  const { status, ok, body } = await requestRaw(config, `/api/presets/${presetId}`, {
+  const { status, ok, body, url } = await requestRaw(config, `/api/presets/${presetId}`, {
     method: "POST",
     body: settings,
   });
-  if (!ok) throw describeFailure(status, body);
+  if (!ok) throw describeFailure(status, body, url);
   return readPresetBody(body);
 }
 
 export async function getLocalBatteryOptions(
   config: CommandCentreConfig
 ): Promise<BatteryOptions> {
-  const { status, ok, body } = await requestRaw(config, "/api/battery-options");
-  if (!ok) throw describeFailure(status, body);
+  const { status, ok, body, url } = await requestRaw(config, "/api/battery-options");
+  if (!ok) throw describeFailure(status, body, url);
   const data = (body as { data?: BatteryOptions } | null)?.data;
   if (!data || typeof data.reservePercent !== "number") {
     throw new CommandCentreError("Command Centre replied without battery options.");
@@ -230,11 +240,11 @@ export async function saveLocalBatteryOptions(
   config: CommandCentreConfig,
   options: BatteryOptions
 ): Promise<BatteryOptions> {
-  const { status, ok, body } = await requestRaw(config, "/api/battery-options", {
+  const { status, ok, body, url } = await requestRaw(config, "/api/battery-options", {
     method: "POST",
     body: options,
   });
-  if (!ok) throw describeFailure(status, body);
+  if (!ok) throw describeFailure(status, body, url);
   const data = (body as { data?: BatteryOptions } | null)?.data;
   if (!data || typeof data.reservePercent !== "number") {
     throw new CommandCentreError("Command Centre replied without battery options.");
@@ -245,8 +255,8 @@ export async function saveLocalBatteryOptions(
 export async function getCommandCentreHealth(
   config: CommandCentreConfig
 ): Promise<CommandCentreHealth> {
-  const { status, ok, body } = await requestRaw(config, "/api/health");
-  if (!ok) throw describeFailure(status, body);
+  const { status, ok, body, url } = await requestRaw(config, "/api/health");
+  if (!ok) throw describeFailure(status, body, url);
   return body as CommandCentreHealth;
 }
 
@@ -285,7 +295,7 @@ function unavailableEvCharger(): RealTimeData["evCharger"] {
 export async function getCommandCentreSnapshot(
   config: CommandCentreConfig
 ): Promise<CommandCentreSnapshot> {
-  const { status, ok, body } = await requestRaw(config, "/api/snapshot");
+  const { status, ok, body, url } = await requestRaw(config, "/api/snapshot");
 
   if (!ok) {
     const payload = (body ?? {}) as {
@@ -307,7 +317,7 @@ export async function getCommandCentreSnapshot(
       };
     }
 
-    throw describeFailure(status, body);
+    throw describeFailure(status, body, url);
   }
 
   const data = body as RealTimeData;

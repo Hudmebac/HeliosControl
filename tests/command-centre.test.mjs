@@ -305,7 +305,22 @@ test('a server error surfaces the status and detail', async () => {
   await withMock({ behaviour: 'server-error' }, async ({ baseUrl }) => {
     await assert.rejects(
       () => client.getCommandCentreSnapshot({ baseUrl, token: 'good-token' }),
-      /returned 500: inverter unreachable/i
+      /returned 500 for .*\/api\/snapshot: inverter unreachable/i
+    );
+  });
+});
+
+test('a 404 names the URL it asked for and what to check', async () => {
+  const client = await loadClient();
+
+  await withMock({}, async ({ baseUrl }) => {
+    await assert.rejects(
+      () => client.getLocalPreset({ baseUrl, token: 'good-token' }, 'timed-charge'),
+      (error) => {
+        assert.match(error.message, /returned 404 for .*\/api\/presets\/timed-charge/i);
+        assert.match(error.message, /predate|already include \/api/i);
+        return true;
+      }
     );
   });
 });

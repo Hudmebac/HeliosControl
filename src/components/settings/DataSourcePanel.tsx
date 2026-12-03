@@ -55,9 +55,10 @@ export function DataSourcePanel() {
         ? ` — inverter ${health.inverter.serial}${health.inverter.model ? ` (${health.inverter.model})` : ''}`
         : "";
       const source = health.source ? ` via ${health.source}` : "";
+      const version = health.version ? ` (service ${health.version})` : "";
       setTestResult({
         ok: true,
-        message: `Connected${source}${inverter}.`,
+        message: `Connected${source}${inverter}${version}.`,
       });
     } catch (error) {
       setTestResult({
