@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { AlertTriangle, CheckCircle2, Loader2, Server } from "lucide-react";
+import { AlertTriangle, CheckCircle2, ClipboardPaste, Loader2, Server } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -42,6 +42,25 @@ export function DataSourcePanel() {
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [keyReport, setKeyReport] = useState<GivTcpKeyReport | null>(null);
   const [isCheckingKeys, setIsCheckingKeys] = useState(false);
+
+  // Clipboard access is not always allowed in an embedded frame, so a failed
+  // read is reported rather than silently doing nothing.
+  const pasteInto = async (field: "baseUrl" | "token") => {
+    try {
+      const text = (await navigator.clipboard.readText()).trim();
+      if (!text) throw new Error("The clipboard is empty.");
+      setTestResult(null);
+      setDataSource({ [field]: text });
+    } catch (error) {
+      setTestResult({
+        ok: false,
+        message:
+          error instanceof Error
+            ? `Could not read the clipboard: ${error.message}`
+            : "Could not read the clipboard. Click the field and press Ctrl+V instead.",
+      });
+    }
+  };
 
   const handleTest = async () => {
     setIsTesting(true);
@@ -139,6 +158,13 @@ export function DataSourcePanel() {
             setTestResult(null);
             setDataSource({ baseUrl: event.target.value });
           }}
+          onPaste={(event) => {
+            const text = event.clipboardData.getData("text").trim();
+            if (!text) return;
+            event.preventDefault();
+            setTestResult(null);
+            setDataSource({ baseUrl: text });
+          }}
           autoComplete="off"
           spellCheck={false}
         />
@@ -161,17 +187,36 @@ export function DataSourcePanel() {
         <Label htmlFor="cc-token" className="text-sm font-medium">
           Access token
         </Label>
-        <Input
-          id="cc-token"
-          type="password"
-          placeholder="Token shown by Command Centre"
-          value={dataSource.token}
-          onChange={(event) => {
-            setTestResult(null);
-            setDataSource({ token: event.target.value });
-          }}
-          autoComplete="off"
-        />
+        <div className="flex gap-2">
+          <Input
+            id="cc-token"
+            type="password"
+            placeholder="Token shown by Command Centre"
+            value={dataSource.token}
+            onChange={(event) => {
+              setTestResult(null);
+              setDataSource({ token: event.target.value });
+            }}
+            onPaste={(event) => {
+              const text = event.clipboardData.getData("text").trim();
+              if (!text) return;
+              event.preventDefault();
+              setTestResult(null);
+              setDataSource({ token: text });
+            }}
+            autoComplete="off"
+            spellCheck={false}
+          />
+          <Button
+            type="button"
+            variant="outline"
+            className="shrink-0"
+            onClick={() => void pasteInto("token")}
+          >
+            <ClipboardPaste className="mr-2 h-4 w-4" />
+            Paste
+          </Button>
+        </div>
         <p className="text-xs text-muted-foreground">
           Stored in this browser only. It protects the service from unauthorised access.
         </p>
