@@ -47,3 +47,29 @@ npm install recharts
 npm install axios
 npm install react-day-picker date-fns
 
+
+## Where it runs, and what that costs you
+
+Helios Control runs in two places, and only one of them can reach Command Centre.
+
+**Netlify** (built from this GitHub repo) serves the app over HTTPS. It can read
+the GivEnergy cloud API, but the browser blocks an HTTPS page from calling
+Command Centre at `http://<pc>:8484` — that is mixed content, not a bug in the
+app. The Settings panel now says so when it detects the combination. Point the
+Helios console's Helios Control window at the Netlify URL if you only need cloud
+reads.
+
+**On the PC** the app has to be served over plain http for local reads to work:
+
+```bash
+npm run dev                        # http://localhost:3000, hot reload
+npm run build && npx next start -p 3000   # production build, same address
+```
+
+That is the address the console's frame should use — `http://localhost:3000` is
+only correct while one of those is actually running. Nothing in this repo binds
+that port on its own, and pointing the console there with no server behind it is
+what leaves the window empty.
+
+To reach Command Centre from outside the house, put it behind an HTTPS tunnel and
+use that address; the app accepts `https://` Command Centre addresses unchanged.

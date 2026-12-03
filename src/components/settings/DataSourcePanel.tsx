@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { AlertTriangle, CheckCircle2, Loader2, Server } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -26,6 +26,14 @@ import { getCommandCentreHealth, CommandCentreError } from "@/lib/command-centre
 export function DataSourcePanel() {
   const { dataSource, setDataSource } = useDataSource();
   const [isTesting, setIsTesting] = useState(false);
+  // An https page cannot call http://localhost - the browser blocks it as mixed
+  // content, which is exactly what a Netlify deploy of this app is.
+  const [isSecurePage, setIsSecurePage] = useState(false);
+
+  useEffect(() => {
+    setIsSecurePage(window.location.protocol === "https:");
+  }, []);
+
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
 
   const handleTest = async () => {
@@ -108,6 +116,16 @@ export function DataSourcePanel() {
         <p className="text-xs text-muted-foreground">
           At home this is the PC&apos;s LAN address. Away from home use the tunnel address instead.
         </p>
+        {isSecurePage && dataSource.baseUrl.trim().toLowerCase().startsWith("http://") && (
+          <p className="flex items-start gap-2 text-xs text-amber-600">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span>
+              This page is served over HTTPS, so the browser blocks plain-http calls to
+              Command Centre. Open Helios Control at http://localhost:3000 on the PC (or put
+              Command Centre behind HTTPS) to use the local service.
+            </span>
+          </p>
+        )}
       </div>
 
       <div className="space-y-2">
