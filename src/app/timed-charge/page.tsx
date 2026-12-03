@@ -6,7 +6,6 @@ import Link from 'next/link';
 import { useApiKey } from "@/hooks/use-api-key";
 import { useToast } from "@/hooks/use-toast";
 import { _fetchGivEnergyAPI } from "@/lib/givenergy";
-import { ApiBudgetExceededError } from "@/lib/api-cache";
 import { getLocalPreset, saveLocalPreset } from "@/lib/command-centre";
 import { getDataSourceSnapshot, resolveReadSource } from "@/hooks/use-data-source";
 import type { NamedPreset, PresetSettings, InverterPresetId, RawPresetResponse, PresetSlot } from '@/lib/types';
@@ -210,8 +209,9 @@ export default function InverterPresetsPage() {
         setCurrentDeviceValues(prev => ({ ...prev, [presetId]: settings }));
         return settings;
     } catch (error) {
-        // A refused cloud read is exactly when Command Centre should answer.
-        if (error instanceof ApiBudgetExceededError && local) {
+        // Any refused cloud read - allowance, a bad key, a timeout - is exactly
+        // when Command Centre should answer.
+        if (local) {
             try {
                 const fallback = await getLocalPreset(local, presetId);
                 setCurrentDeviceValues(prev => ({ ...prev, [presetId]: fallback }));
@@ -286,7 +286,7 @@ export default function InverterPresetsPage() {
         toast({ title: "Preset Activated", description: `"${preset.name}" is now active on the inverter.` });
     } catch (error) {
         // Writing is what a throttled key blocks hardest, so ask the PC first.
-        if (error instanceof ApiBudgetExceededError && local) {
+        if (local) {
             try {
                 await saveLocalPreset(local, preset.presetId, preset.settings);
                 toast({
