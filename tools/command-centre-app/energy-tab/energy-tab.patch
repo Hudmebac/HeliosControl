@@ -1,0 +1,1564 @@
+From 60045d2eec9ada190e4bf9f0218dc5b3072e0063 Mon Sep 17 00:00:00 2001
+From: heliosheggie <heliosheggie@gmail.com>
+Date: Thu, 3 Dec 2026 20:49:48 +0000
+Subject: [PATCH] feat(energy): add the Energy side tab and start the local
+ energy service
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The service reads the inverter on the home network and serves it over HTTP, so
+the dashboard can show live data without spending GivEnergy cloud calls. The
+renderer gets a sidebar entry whose view embeds the service's own status page in
+a webview, the same way web-managed devices are already shown.
+
+Startup never blocks the console: a missing inverter, a busy port or an absent
+adapter is logged and the app still opens. It runs in mock mode until
+settings.energy names an inverterHost or givtcpUrl. The bearer token is kept
+under the data directory so the tab and Helios Control only need it once.
+
+energy-server is .mjs because the main process is CommonJS and a typeless .js
+file with ES module syntax warns on every boot.
+
+Generated with Codebuff 🤖
+Co-Authored-By: Codebuff <noreply@codebuff.com>
+---
+ src/main/energy-server.mjs      | 885 ++++++++++++++++++++++++++++++++
+ src/main/energy-view.html       | 367 +++++++++++++
+ src/main/main.js                |  79 +++
+ src/renderer/index.html         |   1 +
+ src/renderer/js/app.js          |   3 +
+ src/renderer/js/views/energy.js | 104 ++++
+ 6 files changed, 1439 insertions(+)
+ create mode 100644 src/main/energy-server.mjs
+ create mode 100644 src/main/energy-view.html
+ create mode 100644 src/renderer/js/views/energy.js
+
+diff --git a/src/main/energy-server.mjs b/src/main/energy-server.mjs
+new file mode 100644
+index 0000000..6870045
+--- /dev/null
++++ b/src/main/energy-server.mjs
+@@ -0,0 +1,885 @@
++#!/usr/bin/env node
++import * as nodeFs from 'node:fs/promises';
++/**
++ * Helios Command Centre - energy HTTP service.
++ *
++ * Serves the inverter's live reading over HTTP/JSON so Helios Control can show
++ * it at home or away. Runs inside Command Centre's main process, or standalone
++ * from the command line. See docs/command-centre-contract.md in Helios Control
++ * for the endpoints.
++ *
++ * Drop-in: this file has no required dependencies. Mock and GivTCP modes use
++ * only Node built-ins. Modbus mode dynamically imports `givenergy-modbus`, and
++ * only when you actually use it.
++ *
++ *   node energy-server.js --mock
++ *   node energy-server.js --modbus 192.168.1.50
++ *   node energy-server.js --givtcp http://192.168.1.50:8099
++ *
++ * Programmatic:
++ *
++ *   import { startEnergyServer } from './energy-server.js';
++ *   const energy = await startEnergyServer({ token, mode: 'modbus', inverterHost: '192.168.1.50' });
++ *   console.log(energy.url);
++ *   // later: await energy.close();
++ *
++ * Sign conventions, matching the Helios Control contract:
++ *   battery power  positive = discharging, negative = charging
++ *   grid power     positive = exporting,   negative = importing
++ */
++
++import http from 'node:http';
++import crypto from 'node:crypto';
++import { pathToFileURL } from 'node:url';
++
++export const VERSION = '1.0.0';
++export const DEFAULT_PORT = 8484;
++export const DEFAULT_REFRESH_SECONDS = 15;
++
++/** Nominal pack voltage per layout, used to turn Ah into kWh. */
++function nominalBatteryVoltage(model, layout) {
++  if (model === 'all_in_one') return 307;
++  if (layout === 'three_phase') return 76.8;
++  return 51.2;
++}
++
++const round = (value, places = 2) => {
++  const factor = 10 ** places;
++  return Math.round(value * factor) / factor;
++};
++
++const toKw = (watts) => round(watts / 1000, 2);
++
++const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
++
++/** How Helios Control labels the grid: importing, exporting, or idle. */
++function gridFlow(watts) {
++  if (watts > 25) return 'exporting';
++  if (watts < -25) return 'importing';
++  return 'idle';
++}
++
++/** "4 minutes" - for messages a person reads. */
++function describeAge(seconds) {
++  if (seconds === null || seconds === undefined) return 'an unknown time';
++  if (seconds < 90) return `${Math.max(1, Math.round(seconds))} seconds`;
++  if (seconds < 5400) return `${Math.round(seconds / 60)} minutes`;
++  return `${round(seconds / 3600, 1)} hours`;
++}
++
++/** Pull a number out of a value that might be a numeric string. */
++function num(value) {
++  if (typeof value === 'number' && Number.isFinite(value)) return value;
++  if (typeof value === 'string' && value.trim() !== '') {
++    const parsed = Number(value);
++    if (Number.isFinite(parsed)) return parsed;
++  }
++  return undefined;
++}
++
++/**
++ * Breadth-first search for the first object key matching one of `aliases`.
++ *
++ * GivTCP's response nests differently between versions (`Power.Power.x` in one,
++ * `Power.x` in another, flat in older ones), so a name search is steadier than
++ * hard-coding one shape.
++ */
++function findKey(root, aliases) {
++  const wanted = new Set(aliases.map((alias) => alias.toLowerCase()));
++  const queue = [root];
++  const seen = new Set();
++
++  while (queue.length > 0) {
++    const node = queue.shift();
++    if (node === null || typeof node !== 'object' || seen.has(node)) continue;
++    seen.add(node);
++
++    const entries = Array.isArray(node) ? node.entries() : Object.entries(node);
++    for (const [key, value] of entries) {
++      if (typeof key === 'string' && wanted.has(key.toLowerCase())) return value;
++    }
++    for (const [, value] of entries) {
++      if (value !== null && typeof value === 'object') queue.push(value);
++    }
++  }
++
++  return undefined;
++}
++
++// ---------------------------------------------------------------------------
++// Reading -> contract
++// ---------------------------------------------------------------------------
++
++/**
++ * Turn a normalised reading into the payload Helios Control renders.
++ *
++ * A "reading" is: { source, serial, model, solarWatts, batteryWatts,
++ * gridWatts, loadWatts, batteryPercent, capacityKWh, today, at, evCharger }.
++ */
++function toContract(reading) {
++  const capacityKWh = reading.capacityKWh > 0 ? reading.capacityKWh : 0;
++  const batteryPercent = clamp(reading.batteryPercent, 0, 100);
++
++  return {
++    homeConsumption: { value: toKw(reading.loadWatts), unit: 'kW' },
++    solarGeneration: { value: toKw(reading.solarWatts), unit: 'kW' },
++    battery: {
++      value: Math.round(batteryPercent),
++      unit: '%',
++      percentage: round(batteryPercent, 1),
++      rawPowerWatts: Math.round(reading.batteryWatts),
++      energyKWh: round((capacityKWh * batteryPercent) / 100, 1),
++      capacityKWh: round(capacityKWh, 1),
++    },
++    grid: {
++      value: toKw(Math.abs(reading.gridWatts)),
++      unit: 'kW',
++      flow: gridFlow(reading.gridWatts),
++    },
++    ...(reading.evCharger ? { evCharger: reading.evCharger } : {}),
++    timestamp: reading.at.getTime(),
++    rawHomeConsumptionWatts: Math.round(reading.loadWatts),
++    rawSolarPowerWatts: Math.round(reading.solarWatts),
++    rawGridPowerWatts: Math.round(reading.gridWatts),
++    rawBatteryPowerWattsFromAPI: Math.round(reading.batteryWatts),
++    inferredRawBatteryPowerWatts: Math.round(reading.batteryWatts),
++    today: reading.today,
++  };
++}
++
++const emptyToday = () => ({
++  solar: 0,
++  gridImport: 0,
++  gridExport: 0,
++  batteryCharge: 0,
++  batteryDischarge: 0,
++  consumption: 0,
++  acCharge: 0,
++});
++
++// ---------------------------------------------------------------------------
++// Source: mock
++// ---------------------------------------------------------------------------
++
++/**
++ * A simulated house, so the whole chain runs without an inverter.
++ *
++ * Energy balance: load = solar + battery - grid (battery + = discharge,
++ * grid + = export). The battery absorbs or covers the difference between solar
++ * and load, and the grid takes the remainder, so the numbers always add up.
++ */
++function createMockSource(settings) {
++  const mock = settings.mock ?? {};
++  const fixed = mock.fixed === true;
++  const capacityKWh = num(mock.capacityKWh) ?? 10.2;
++  const startedAt = Date.now();
++
++  let batteryPercent = clamp(num(mock.batteryPercent) ?? 76, 0, 100);
++  let solarKWh = 4.21;
++  let importKWh = 0.83;
++  let exportKWh = 1.44;
++  let chargeKWh = 2.1;
++  let dischargeKWh = 1.7;
++  let acChargeKWh = 0;
++  let lastAt = startedAt;
++
++  function modelled(now) {
++    // Solar follows a rough daylight curve peaking around 13:00.
++    const hour = new Date(now).getHours() + new Date(now).getMinutes() / 60;
++    const daylight = Math.max(0, Math.sin(((hour - 6) / 14) * Math.PI));
++    const solarWatts = Math.round(daylight * 3600);
++
++    const loadWatts = Math.round(420 + 120 * Math.sin((now - startedAt) / 40000));
++
++    const surplus = solarWatts - loadWatts;
++    const batteryWatts = surplus >= 0 ? -Math.min(surplus, 2000) : Math.min(-surplus, 1500);
++    const gridWatts = solarWatts + batteryWatts - loadWatts;
++
++    return { solarWatts, loadWatts, batteryWatts, gridWatts };
++  }
++
++  return {
++    source: 'mock',
++    async read() {
++      const now = Date.now();
++
++      let solarWatts;
++      let loadWatts;
++      let batteryWatts;
++      let gridWatts;
++
++      if (fixed) {
++        solarWatts = num(mock.solarPower) ?? 1850;
++        loadWatts = num(mock.loadPower) ?? 420;
++        batteryWatts = num(mock.batteryPower) ?? -640;
++        gridWatts = num(mock.gridPower) ?? solarWatts + batteryWatts - loadWatts;
++        batteryPercent = clamp(num(mock.batteryPercent) ?? batteryPercent, 0, 100);
++      } else {
++        ({ solarWatts, loadWatts, batteryWatts, gridWatts } = modelled(now));
++
++        // Integrate the battery so the state of charge actually moves.
++        const hours = Math.max(0, (now - lastAt) / 3_600_000);
++        lastAt = now;
++        batteryPercent = clamp(batteryPercent + (batteryWatts * hours) / 10 / capacityKWh, 0, 100);
++
++        if (batteryWatts > 0) dischargeKWh += (batteryWatts * hours) / 1000;
++        if (batteryWatts < 0) chargeKWh += (-batteryWatts * hours) / 1000;
++        solarKWh += (solarWatts * hours) / 1000;
++        if (gridWatts < 0) importKWh += (-gridWatts * hours) / 1000;
++        if (gridWatts > 0) exportKWh += (gridWatts * hours) / 1000;
++      }
++
++      return {
++        source: 'mock',
++        serial: mock.serial ?? 'MOCK000000',
++        model: mock.model ?? 'mock_hybrid',
++        solarWatts,
++        batteryWatts,
++        gridWatts,
++        loadWatts,
++        batteryPercent,
++        capacityKWh,
++        today: fixed
++          ? emptyToday()
++          : {
++              solar: round(solarKWh, 1),
++              gridImport: round(importKWh, 1),
++              gridExport: round(exportKWh, 1),
++              batteryCharge: round(chargeKWh, 1),
++              batteryDischarge: round(dischargeKWh, 1),
++              consumption: round(Math.max(0, solarKWh + importKWh - exportKWh - acChargeKWh), 1),
++              acCharge: round(acChargeKWh, 1),
++            },
++        at: new Date(now),
++        evCharger: {
++          value: 'N/A',
++          unit: 'kW',
++          status: 'Disconnected',
++          rawStatus: 'available',
++          sessionKWhDelivered: 0,
++        },
++      };
++    },
++  };
++}
++
++// ---------------------------------------------------------------------------
++// Source: GivTCP REST (port 8099)
++// ---------------------------------------------------------------------------
++
++function createGivTcpSource(settings) {
++  const base = String(settings.givtcpUrl ?? '').replace(/\/+$/, '');
++
++  async function fetchReadData() {
++    const attempt = async (method) => {
++      const response = await fetch(`${base}/readData`, {
++        method,
++        headers: { Accept: 'application/json' },
++        signal: AbortSignal.timeout(10_000),
++      });
++      if (!response.ok) {
++        const error = new Error(`GivTCP returned ${response.status} for /readData`);
++        error.status = response.status;
++        throw error;
++      }
++      return response.json();
++    };
++
++    try {
++      return await attempt('GET');
++    } catch (error) {
++      // Some GivTCP versions only accept POST here.
++      if (error.status === 405) return attempt('POST');
++      throw error;
++    }
++  }
++
++  return {
++    source: 'givtcp',
++    async read() {
++      const body = await fetchReadData();
++      const result = body?.result ?? body;
++
++      const solarWatts = num(findKey(result, ['solar_power', 'pv_power', 'solarPower'])) ?? 0;
++      const gridWatts = num(findKey(result, ['grid_power', 'gridPower'])) ?? 0;
++      const loadWatts =
++        num(findKey(result, ['load_power', 'home_power', 'consumption_power'])) ?? 0;
++      let batteryWatts = num(findKey(result, ['battery_power', 'batteryPower'])) ?? 0;
++      const batteryPercent = num(findKey(result, ['battery_percent', 'battery_soc', 'soc'])) ?? 0;
++
++      // GivTCP reports battery power positive while discharging, matching the
++      // register it reads. Flip it if your version/build does the opposite.
++      if (settings.batterySign === 'positive-charge') batteryWatts = -batteryWatts;
++
++      const todayBlock = findKey(result, ['today']);
++      const today = emptyToday();
++      if (todayBlock && typeof todayBlock === 'object') {
++        today.solar = round(num(todayBlock.solar) ?? 0, 1);
++        today.gridImport = round(num(todayBlock.import) ?? 0, 1);
++        today.gridExport = round(num(todayBlock.export) ?? 0, 1);
++        today.batteryCharge = round(num(todayBlock.charge) ?? 0, 1);
++        today.batteryDischarge = round(num(todayBlock.discharge) ?? 0, 1);
++        today.consumption = round(num(todayBlock.consumption) ?? 0, 1);
++        today.acCharge = round(num(todayBlock.AC_Charge) ?? num(todayBlock.ac_charge) ?? 0, 1);
++      }
++
++      const capacityAh = num(findKey(result, ['battery_capacity_ah', 'batteryCapacityAh']));
++
++      return {
++        source: 'givtcp',
++        serial: findKey(result, ['serial_number', 'invertor_serial', 'serial']) ?? undefined,
++        model: findKey(result, ['device_type', 'model']) ?? undefined,
++        solarWatts,
++        batteryWatts,
++        gridWatts,
++        loadWatts,
++        batteryPercent,
++        capacityKWh: capacityAh ? (capacityAh * 51.2) / 1000 : 0,
++        today,
++        at: new Date(),
++        evCharger: undefined,
++      };
++    },
++  };
++}
++
++// ---------------------------------------------------------------------------
++// Source: Modbus 8899 via givenergy-modbus
++// ---------------------------------------------------------------------------
++
++function fromModbusSnapshot(snapshot, sampledAt) {
++  const layout = snapshot.layout;
++  const solar = snapshot.solar ?? {};
++  const battery = snapshot.battery ?? {};
++  const grid = snapshot.grid ?? {};
++  const load = snapshot.load ?? {};
++  const inverter = snapshot.inverter ?? {};
++
++  const capacityAh = num(snapshot.identity?.batteryCapacityAh) ?? 0;
++  const capacityKWh = capacityAh * (nominalBatteryVoltage(snapshot.model, layout) / 1000);
++
++  const gridImport = num(grid.energy?.importTodayKwh) ?? 0;
++  const gridExport = num(grid.energy?.exportTodayKwh) ?? 0;
++  const solarToday = num(solar.energyTodayKwh) ?? 0;
++  const acCharge = num(inverter.energy?.acChargeTodayKwh) ?? 0;
++
++  // The library leaves this out on AC-coupled models, where the register does
++  // not exist; fall back to the same formula the GivEnergy app uses.
++  const consumption =
++    num(load.energyTodayKwh) ?? Math.max(0, solarToday + gridImport - gridExport - acCharge);
++
++  return {
++    source: 'modbus',
++    serial: snapshot.identity?.serialNumber,
++    model: snapshot.model,
++    solarWatts: num(solar.power) ?? 0,
++    // The library already uses the contract's signs: + discharge, - charge.
++    batteryWatts: num(battery.power) ?? 0,
++    // + export, - import.
++    gridWatts: num(grid.power) ?? 0,
++    loadWatts: num(load.power) ?? 0,
++    batteryPercent: num(battery.stateOfCharge) ?? 0,
++    capacityKWh,
++    today: {
++      solar: round(solarToday, 1),
++      gridImport: round(gridImport, 1),
++      gridExport: round(gridExport, 1),
++      batteryCharge: round(num(battery.energy?.chargeTodayKwh) ?? 0, 1),
++      batteryDischarge: round(num(battery.energy?.dischargeTodayKwh) ?? 0, 1),
++      consumption: round(consumption, 1),
++      acCharge: round(acCharge, 1),
++    },
++    at: sampledAt,
++    evCharger: undefined,
++  };
++}
++
++function createModbusSource(settings) {
++  let inverter = null;
++  let connecting = null;
++  let lastError = null;
++  // The library keeps its last snapshot when the socket drops, so getData()
++  // alone cannot tell a live reading from a cached one. Track the connection
++  // and when the inverter last actually produced data.
++  let connected = false;
++  let lastDataAt = 0;
++
++  async function connect() {
++    let library;
++    try {
++      library = await import('givenergy-modbus');
++    } catch {
++      throw new Error(
++        'Modbus mode needs the givenergy-modbus package. Run: npm install givenergy-modbus'
++      );
++    }
++
++    const instance = await library.GivEnergyInverter.connect({
++      host: settings.inverterHost,
++      port: settings.inverterPort,
++      autoReconnect: true,
++      pollIntervalMs: Math.max(5, settings.refreshSeconds) * 1000,
++    });
++
++    connected = true;
++    lastDataAt = Date.now();
++
++    instance.on('data', () => {
++      connected = true;
++      lastDataAt = Date.now();
++      lastError = null;
++    });
++    instance.on('lost', (error) => {
++      connected = false;
++      lastError = error instanceof Error ? error : new Error(String(error));
++      settings.log?.warn?.(`[energy] inverter connection lost: ${lastError.message}`);
++    });
++    instance.on('reconnected', () => {
++      connected = true;
++      lastDataAt = Date.now();
++      lastError = null;
++    });
++
++    return instance;
++  }
++
++  return {
++    source: 'modbus',
++    async read() {
++      if (!inverter) {
++        if (!connecting) {
++          connecting = connect().then(
++            (instance) => {
++              inverter = instance;
++              connecting = null;
++              return instance;
++            },
++            (error) => {
++              connecting = null;
++              throw error;
++            }
++          );
++        }
++        await connecting;
++      }
++
++      if (!connected) {
++        throw new Error(
++          lastError
++            ? `Inverter connection lost: ${lastError.message}`
++            : 'Not connected to the inverter yet.'
++        );
++      }
++
++      const snapshot = inverter.getData();
++      if (!snapshot) throw new Error('The inverter has not completed a poll yet.');
++
++      // Stamp the reading with when the inverter produced it, not when we asked,
++      // so a cached snapshot ages instead of looking fresh on every read.
++      return fromModbusSnapshot(snapshot, new Date(lastDataAt));
++    },
++    async close() {
++      const instance = inverter;
++      inverter = null;
++      connected = false;
++      if (instance) await instance.stop?.();
++    },
++  };
++}
++
++function createSource(settings) {
++  if (settings.mode === 'modbus') {
++    if (!settings.inverterHost) throw new Error('modbus mode needs inverterHost (the dongle IP).');
++    return createModbusSource(settings);
++  }
++  if (settings.mode === 'givtcp') {
++    if (!settings.givtcpUrl) throw new Error('givtcp mode needs givtcpUrl (e.g. http://ip:8099).');
++    return createGivTcpSource(settings);
++  }
++  return createMockSource(settings);
++}
++
++// ---------------------------------------------------------------------------
++// HTTP server
++// ---------------------------------------------------------------------------
++
++function resolveConfig(config) {
++  const mode =
++    config.mode ?? (config.inverterHost ? 'modbus' : config.givtcpUrl ? 'givtcp' : 'mock');
++  const refreshSeconds = clamp(config.refreshSeconds ?? DEFAULT_REFRESH_SECONDS, 2, 3600);
++
++  return {
++    port: config.port ?? DEFAULT_PORT,
++    host: config.host ?? '0.0.0.0',
++    token: config.token ?? '',
++    mode,
++    inverterHost: config.inverterHost,
++    inverterPort: config.inverterPort ?? 8899,
++    givtcpUrl: config.givtcpUrl,
++    batterySign: config.batterySign ?? 'positive-discharge',
++    allowedOrigins: config.allowedOrigins ?? ['*'],
++    refreshSeconds,
++    // How old a reading may be before it stops counting as live: three refresh
++    // intervals, never under a minute, so a single missed poll is not an outage.
++    staleAfterSeconds: clamp(
++      config.staleAfterSeconds ?? Math.max(60, refreshSeconds * 3),
++      1,
++      86_400
++    ),
++    mock: config.mock ?? {},
++    log: config.log ?? console,
++  };
++}
++
++function bearerMatches(header, token) {
++  if (!header || !token) return false;
++  const match = /^Bearer\s+(.+)$/i.exec(String(header).trim());
++  if (!match) return false;
++
++  const given = Buffer.from(match[1]);
++  const expected = Buffer.from(token);
++  return given.length === expected.length && crypto.timingSafeEqual(given, expected);
++}
++
++function applyCors(req, res, allowedOrigins) {
++  const origin = req.headers.origin;
++
++  if (allowedOrigins.includes('*')) {
++    res.setHeader('Access-Control-Allow-Origin', '*');
++  } else if (origin && allowedOrigins.includes(origin)) {
++    res.setHeader('Access-Control-Allow-Origin', origin);
++    res.setHeader('Vary', 'Origin');
++  }
++
++  res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
++  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
++  res.setHeader('Access-Control-Max-Age', '600');
++}
++
++let cachedView = null;
++
++/** The status page, read once and kept in memory. */
++async function viewHtml() {
++  if (cachedView === null) {
++    cachedView = await nodeFs.readFile(new URL('./energy-view.html', import.meta.url), 'utf8');
++  }
++  return cachedView;
++}
++
++function sendJson(res, status, body) {
++  const payload = JSON.stringify(body);
++  res.writeHead(status, {
++    'Content-Type': 'application/json; charset=utf-8',
++    'Content-Length': Buffer.byteLength(payload),
++    'Cache-Control': 'no-store',
++  });
++  res.end(payload);
++}
++
++/**
++ * Build the server and its state without listening, so tests can drive it.
++ */
++export function createEnergyServer(config = {}) {
++  const settings = resolveConfig(config);
++  const token = settings.token || crypto.randomBytes(24).toString('base64url');
++  const source = createSource(settings);
++
++  const state = {
++    snapshot: null,
++    lastOkAt: null,
++    lastError: null,
++    startedAt: Date.now(),
++    reading: null,
++  };
++
++  let refreshing = null;
++
++  async function refreshNow() {
++    if (refreshing) return refreshing;
++
++    refreshing = (async () => {
++      try {
++        const reading = await source.read();
++        state.reading = reading;
++        state.snapshot = toContract(reading);
++        state.lastOkAt = Date.now();
++        state.lastError = null;
++      } catch (error) {
++        const message = error instanceof Error ? error.message : String(error);
++        if (message !== state.lastError) {
++          settings.log?.warn?.(`[energy] read failed: ${message}`);
++        }
++        state.lastError = message;
++      } finally {
++        refreshing = null;
++      }
++
++      return state.snapshot;
++    })();
++
++    return refreshing;
++  }
++
++  /**
++   * How old the reading is, from the time the inverter produced it.
++   *
++   * Deliberately not "when did we last ask": a source that keeps answering with
++   * a cached snapshot must still go stale.
++   */
++  function freshness() {
++    if (!state.snapshot) return { ageSeconds: null, stale: true };
++    const ageSeconds = Math.max(0, (Date.now() - state.snapshot.timestamp) / 1000);
++    return {
++      ageSeconds: Math.round(ageSeconds),
++      stale: ageSeconds > settings.staleAfterSeconds,
++    };
++  }
++
++  function health() {
++    const { ageSeconds, stale } = freshness();
++
++    return {
++      status:
++        state.snapshot === null
++          ? state.lastError
++            ? 'error'
++            : 'starting'
++          : stale
++            ? 'degraded'
++            : 'ok',
++      source: source.source,
++      inverter: {
++        serial: state.reading?.serial ?? undefined,
++        model: state.reading?.model ?? undefined,
++      },
++      version: VERSION,
++      uptimeSeconds: Math.round((Date.now() - state.startedAt) / 1000),
++      lastReadingAt: state.snapshot?.timestamp ?? null,
++      ageSeconds,
++      stale,
++      staleAfterSeconds: settings.staleAfterSeconds,
++      lastError: state.lastError,
++      mock: source.source === 'mock' || undefined,
++    };
++  }
++
++  const server = http.createServer(async (req, res) => {
++    applyCors(req, res, settings.allowedOrigins);
++
++    if (req.method === 'OPTIONS') {
++      res.writeHead(204, { 'Cache-Control': 'no-store' });
++      res.end();
++      return;
++    }
++
++    const url = new URL(req.url ?? '/', 'http://localhost');
++    const pathname = url.pathname.replace(/\/+$/, '') || '/';
++
++    if (pathname === '/') {
++      sendJson(res, 200, {
++        service: 'helios-command-centre',
++        version: VERSION,
++        source: source.source,
++        endpoints: ['/api/health', '/api/snapshot'],
++        view: '/view',
++      });
++      return;
++    }
++
++    if (pathname === '/view') {
++      // Static and data-free, so it needs no token: everything it shows it
++      // fetches from the API with the Bearer token it was given.
++      try {
++        const html = await viewHtml();
++        res.writeHead(200, {
++          'Content-Type': 'text/html; charset=utf-8',
++          'Content-Length': Buffer.byteLength(html),
++          'Cache-Control': 'no-store',
++        });
++        res.end(html);
++      } catch (error) {
++        sendJson(res, 500, {
++          error: 'energy-view.html is missing next to energy-server.js.',
++          detail: error instanceof Error ? error.message : String(error),
++        });
++      }
++      return;
++    }
++
++    if (!pathname.startsWith('/api/')) {
++      sendJson(res, 404, { error: 'Not found.' });
++      return;
++    }
++
++    if (!bearerMatches(req.headers.authorization, token)) {
++      sendJson(res, 401, { error: 'Unauthorised. Send Authorization: Bearer <token>.' });
++      return;
++    }
++
++    if (req.method !== 'GET') {
++      sendJson(res, 405, { error: `Method ${req.method} not allowed.` });
++      return;
++    }
++
++    if (pathname === '/api/health') {
++      sendJson(res, 200, health());
++      return;
++    }
++
++    if (pathname === '/api/snapshot') {
++      if (!state.snapshot) {
++        sendJson(res, 503, {
++          error: 'No reading yet. The inverter has not answered since the service started.',
++          detail: state.lastError ?? undefined,
++        });
++        return;
++      }
++
++      const { ageSeconds, stale } = freshness();
++
++      if (stale) {
++        // Never pass a cached reading off as live. It is still included, so a
++        // caller can show "last known" if it wants to, but not as current data.
++        sendJson(res, 503, {
++          error: `No live reading from the inverter; the last one is ${describeAge(ageSeconds)} old.`,
++          detail: state.lastError ?? undefined,
++          stale: true,
++          ageSeconds,
++          lastReading: state.snapshot,
++        });
++        return;
++      }
++
++      sendJson(res, 200, { ...state.snapshot, ageSeconds });
++      return;
++    }
++
++    sendJson(res, 404, { error: 'Not found.' });
++  });
++
++  return { server, settings, source, state, token, refreshNow, health };
++}
++
++/**
++ * Start serving. Resolves once the port is listening, before the first reading
++ * arrives, so a slow inverter never blocks startup.
++ */
++export async function startEnergyServer(config = {}) {
++  const built = createEnergyServer(config);
++  const { server, settings, source, refreshNow } = built;
++
++  await new Promise((resolve, reject) => {
++    const onError = (error) => reject(error);
++    server.once('error', onError);
++    server.listen(settings.port, settings.host, () => {
++      server.off('error', onError);
++      resolve();
++    });
++  });
++
++  // First read immediately, then keep a warm cache for every client.
++  void refreshNow();
++  const timer = setInterval(() => void refreshNow(), settings.refreshSeconds * 1000);
++  timer.unref?.();
++
++  const address = server.address();
++  const port = typeof address === 'object' && address ? address.port : settings.port;
++  const displayHost =
++    settings.host === '0.0.0.0' || settings.host === '::' ? 'localhost' : settings.host;
++
++  return {
++    ...built,
++    port,
++    url: `http://${displayHost}:${port}`,
++    async close() {
++      clearInterval(timer);
++      await source.close?.();
++      await new Promise((resolve) => server.close(resolve));
++    },
++  };
++}
++
++// ---------------------------------------------------------------------------
++// CLI
++// ---------------------------------------------------------------------------
++
++function parseArgs(argv) {
++  const config = {};
++
++  for (let index = 0; index < argv.length; index++) {
++    const arg = argv[index];
++    const next = () => argv[++index];
++
++    if (arg === '--mock') config.mode = 'mock';
++    else if (arg === '--modbus') {
++      config.mode = 'modbus';
++      config.inverterHost = next();
++    } else if (arg === '--givtcp') {
++      config.mode = 'givtcp';
++      config.givtcpUrl = next();
++    } else if (arg === '--port') config.port = Number(next());
++    else if (arg === '--host') config.host = next();
++    else if (arg === '--token') config.token = next();
++    else if (arg === '--refresh') config.refreshSeconds = Number(next());
++    else if (arg === '--help' || arg === '-h') config.help = true;
++    else if (arg.startsWith('--')) {
++      console.error(`Unknown option: ${arg}`);
++      process.exit(1);
++    }
++  }
++
++  return config;
++}
++
++function printHelp() {
++  console.log(`Helios Command Centre energy service ${VERSION}
++
++  node energy-server.js --mock                     simulated data, no inverter
++  node energy-server.js --modbus 192.168.1.50     read the dongle on port 8899
++  node energy-server.js --givtcp http://ip:8099   read a GivTCP instance
++
++Options:
++  --port <n>       listen port (default ${DEFAULT_PORT})
++  --host <addr>    listen address (default 0.0.0.0, so other devices can reach it)
++  --token <text>   access token (default: generated and printed once)
++  --refresh <s>    seconds between inverter reads (default ${DEFAULT_REFRESH_SECONDS})
++`);
++}
++
++async function main() {
++  const config = parseArgs(process.argv.slice(2));
++  if (config.help) {
++    printHelp();
++    return;
++  }
++
++  const energy = await startEnergyServer(config);
++
++  console.log(`Helios Command Centre energy service ${VERSION}`);
++  console.log(`  mode:   ${energy.settings.mode}${energy.settings.mode === 'mock' ? '  (SIMULATED DATA)' : ''}`);
++  console.log(`  url:    ${energy.url}`);
++  console.log(`  token:  ${energy.token}`);
++  console.log('');
++  console.log('In Helios Control: Settings -> Data Source -> Command Centre');
++  console.log(`  address: ${energy.url}`);
++  console.log(`  token:   ${energy.token}`);
++  console.log('');
++  console.log('Press Ctrl+C to stop.');
++
++  const shutdown = async () => {
++    await energy.close();
++    process.exit(0);
++  };
++  process.on('SIGINT', shutdown);
++  process.on('SIGTERM', shutdown);
++}
++
++const isMain =
++  process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
++
++if (isMain) {
++  main().catch((error) => {
++    console.error('Failed to start:', error.message);
++    process.exit(1);
++  });
++}
+diff --git a/src/main/energy-view.html b/src/main/energy-view.html
+new file mode 100644
+index 0000000..4e5d6f7
+--- /dev/null
++++ b/src/main/energy-view.html
+@@ -0,0 +1,367 @@
++<!doctype html>
++<html lang="en">
++<head>
++<meta charset="utf-8">
++<meta name="viewport" content="width=device-width, initial-scale=1">
++<meta name="color-scheme" content="dark">
++<title>Helios Energy</title>
++<style>
++  :root {
++    --bg: #0b1015;
++    --card: #131b23;
++    --line: #1f2a35;
++    --text: #e7eef5;
++    --muted: #8ea0b2;
++    --ok: #35c9a5;
++    --warn: #f5a524;
++    --bad: #f2695c;
++    --home: #4ea8ff;
++    --solar: #f5c451;
++    --grid: #b07cff;
++    --battery: #35c9a5;
++  }
++  * { box-sizing: border-box; }
++  body {
++    margin: 0;
++    background: var(--bg);
++    color: var(--text);
++    font: 14px/1.45 "Segoe UI", system-ui, -apple-system, sans-serif;
++  }
++  main { padding: 16px; max-width: 960px; margin: 0 auto; }
++
++  .bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
++  .bar h1 { font-size: 16px; font-weight: 600; margin: 0; letter-spacing: .2px; }
++  .bar .right { margin-left: auto; }
++
++  .pill {
++    font-size: 11px; font-weight: 600; letter-spacing: .4px; text-transform: uppercase;
++    padding: 3px 9px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted);
++  }
++  .pill.ok { color: var(--ok); border-color: #1d4a3f; background: #10241f; }
++  .pill.warn { color: var(--warn); border-color: #4a3a1d; background: #241f10; }
++  .pill.bad { color: var(--bad); border-color: #4a211d; background: #241312; }
++
++  .muted { color: var(--muted); font-size: 12px; }
++
++  .banner {
++    margin: 0 0 14px; padding: 10px 12px; border-radius: 10px; font-size: 12.5px;
++    border: 1px solid #4a3a1d; background: #241f10; color: #f2d49b;
++  }
++
++  .cards { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
++  .card {
++    background: var(--card); border: 1px solid var(--line); border-radius: 12px;
++    padding: 12px 14px; margin: 0 0 12px;
++  }
++  .cards .card { margin: 0; }
++  .card h2 {
++    margin: 0 0 8px; font-size: 11px; font-weight: 600; letter-spacing: .6px;
++    text-transform: uppercase; color: var(--muted);
++  }
++  .value { margin: 0; font-size: 26px; font-weight: 600; font-variant-numeric: tabular-nums; }
++  .value small { font-size: 13px; font-weight: 500; color: var(--muted); margin-left: 4px; }
++  .value.home { color: var(--home); }
++  .value.solar { color: var(--solar); }
++  .value.grid { color: var(--grid); }
++  .value.battery { color: var(--battery); }
++
++  .bar-track { height: 6px; border-radius: 999px; background: #0a0f14; border: 1px solid var(--line); margin: 8px 0 6px; overflow: hidden; }
++  .bar-fill { display: block; height: 100%; background: var(--battery); width: 0; }
++
++  .totals { display: grid; gap: 8px 16px; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); margin: 0; }
++  .totals div { display: flex; flex-direction: column; gap: 2px; }
++  .totals dt { font-size: 11px; color: var(--muted); }
++  .totals dd { margin: 0; font-size: 15px; font-variant-numeric: tabular-nums; }
++
++  .setup {
++    max-width: 420px; margin: 40px auto; padding: 18px; background: var(--card);
++    border: 1px solid var(--line); border-radius: 12px;
++  }
++  .setup h2 { margin: 0 0 6px; font-size: 15px; }
++  .setup form { display: flex; gap: 8px; margin: 12px 0 8px; }
++  .setup input {
++    flex: 1; min-width: 0; padding: 8px 10px; border-radius: 8px; color: var(--text);
++    background: #0a0f14; border: 1px solid var(--line); font: inherit;
++  }
++  .setup button {
++    padding: 8px 14px; border-radius: 8px; border: 1px solid #1d4a3f; cursor: pointer;
++    background: #10241f; color: var(--ok); font: inherit; font-weight: 600;
++  }
++  [hidden] { display: none !important; }
++</style>
++</head>
++<body>
++<main>
++  <header class="bar">
++    <h1>Helios Energy</h1>
++    <span id="status" class="pill">Connecting</span>
++    <span id="source" class="muted"></span>
++    <span id="age" class="muted right"></span>
++  </header>
++
++  <p id="banner" class="banner" hidden></p>
++
++  <section class="cards" id="cards" hidden>
++    <article class="card">
++      <h2>Home</h2>
++      <p class="value home"><span id="home">--</span><small>kW</small></p>
++      <p class="muted" id="home-sub">&nbsp;</p>
++    </article>
++    <article class="card">
++      <h2>Solar</h2>
++      <p class="value solar"><span id="solar">--</span><small>kW</small></p>
++      <p class="muted" id="solar-sub">&nbsp;</p>
++    </article>
++    <article class="card">
++      <h2>Grid</h2>
++      <p class="value grid"><span id="grid">--</span><small>kW</small></p>
++      <p class="muted" id="grid-sub">&nbsp;</p>
++    </article>
++    <article class="card">
++      <h2>Battery</h2>
++      <p class="value battery"><span id="battery">--</span><small>%</small></p>
++      <div class="bar-track"><span class="bar-fill" id="battery-bar"></span></div>
++      <p class="muted" id="battery-sub">&nbsp;</p>
++    </article>
++  </section>
++
++  <section class="card" id="today-card" hidden>
++    <h2>Today</h2>
++    <dl class="totals">
++      <div><dt>Solar</dt><dd id="t-solar">--</dd></div>
++      <div><dt>Grid import</dt><dd id="t-import">--</dd></div>
++      <div><dt>Grid export</dt><dd id="t-export">--</dd></div>
++      <div><dt>Battery charge</dt><dd id="t-charge">--</dd></div>
++      <div><dt>Battery discharge</dt><dd id="t-discharge">--</dd></div>
++      <div><dt>Consumption</dt><dd id="t-consumption">--</dd></div>
++    </dl>
++  </section>
++
++  <section class="card" id="error-card" hidden>
++    <h2>Last error</h2>
++    <p class="muted" id="error-text"></p>
++  </section>
++</main>
++
++<section class="setup" id="setup" hidden>
++  <h2>Connect this view</h2>
++  <p class="muted">Paste the token the energy service printed. It stays in this browser only.</p>
++  <form id="token-form">
++    <input id="token-input" type="password" autocomplete="off" spellcheck="false" placeholder="Service token">
++    <button type="submit">Save</button>
++  </form>
++  <p class="muted">Tip: load <code>/view?token=…</code> once — the page remembers it and clears it from the address bar.</p>
++</section>
++
++<script>
++(function () {
++  var TOKEN_KEY = 'helios-energy-view-token';
++  var REFRESH_MS = 5000;
++
++  function el(id) { return document.getElementById(id); }
++
++  // A tab can hand the token over in the URL; keep it, then forget the URL copy.
++  var params = new URLSearchParams(window.location.search);
++  var supplied = params.get('token');
++  if (supplied) {
++    try { window.localStorage.setItem(TOKEN_KEY, supplied); } catch (e) { /* private mode */ }
++    params.delete('token');
++    var rest = params.toString();
++    window.history.replaceState(null, '', window.location.pathname + (rest ? '?' + rest : ''));
++  }
++
++  function token() {
++    try { return window.localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; }
++  }
++
++  function setStatus(text, tone) {
++    var node = el('status');
++    node.textContent = text;
++    node.className = 'pill' + (tone ? ' ' + tone : '');
++  }
++
++  function show(id, visible) { el(id).hidden = !visible; }
++
++  function number(value, digits) {
++    if (typeof value !== 'number' || !isFinite(value)) return '--';
++    return value.toFixed(digits === undefined ? 2 : digits);
++  }
++
++  function powerOf(metric) {
++    if (!metric || typeof metric.value !== 'number') return '--';
++    return metric.value.toFixed(2);
++  }
++
++  function clock(ms) {
++    if (!ms) return '';
++    return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
++  }
++
++  function ago(seconds) {
++    if (typeof seconds !== 'number') return '';
++    if (seconds < 60) return seconds + 's ago';
++    if (seconds < 3600) return Math.round(seconds / 60) + 'm ago';
++    return Math.round(seconds / 3600) + 'h ago';
++  }
++
++  function failing() {
++    // A 401 means the stored token is wrong or was rotated.
++    show('cards', false);
++    show('today-card', false);
++    show('setup', true);
++    setStatus('Token needed', 'warn');
++    el('token-input').focus();
++  }
++
++  function render(reading) {
++    show('setup', false);
++    show('cards', true);
++
++    el('home').textContent = powerOf(reading.homeConsumption);
++    el('solar').textContent = powerOf(reading.solarGeneration);
++    el('grid').textContent = powerOf(reading.grid);
++
++    var flow = (reading.grid && reading.grid.flow) || 'idle';
++    el('grid-sub').textContent = flow.charAt(0).toUpperCase() + flow.slice(1);
++
++    var battery = reading.battery || {};
++    var percent = typeof battery.percentage === 'number' ? Math.max(0, Math.min(100, battery.percentage)) : 0;
++    el('battery').textContent = typeof battery.percentage === 'number' ? String(Math.round(battery.percentage)) : '--';
++    el('battery-bar').style.width = percent + '%';
++
++    var watts = typeof battery.rawPowerWatts === 'number' ? battery.rawPowerWatts : null;
++    var batteryNote = '';
++    if (watts !== null && Math.abs(watts) > 20) {
++      batteryNote = (watts < 0 ? 'Charging ' : 'Discharging ') + number(Math.abs(watts) / 1000) + ' kW';
++    } else {
++      batteryNote = 'Idle';
++    }
++    if (typeof battery.energyKWh === 'number' && typeof battery.capacityKWh === 'number') {
++      batteryNote += ' · ' + battery.energyKWh.toFixed(1) + ' of ' + battery.capacityKWh.toFixed(1) + ' kWh';
++    }
++    el('battery-sub').textContent = batteryNote;
++
++    el('solar-sub').textContent = reading.today && typeof reading.today.solar === 'number'
++      ? reading.today.solar.toFixed(2) + ' kWh generated today'
++      : '\u00a0';
++    el('home-sub').textContent = reading.today && typeof reading.today.consumption === 'number'
++      ? reading.today.consumption.toFixed(2) + ' kWh used today'
++      : '\u00a0';
++
++    var today = reading.today;
++    if (today) {
++      show('today-card', true);
++      el('t-solar').textContent = number(today.solar) + ' kWh';
++      el('t-import').textContent = number(today.gridImport) + ' kWh';
++      el('t-export').textContent = number(today.gridExport) + ' kWh';
++      el('t-charge').textContent = number(today.batteryCharge) + ' kWh';
++      el('t-discharge').textContent = number(today.batteryDischarge) + ' kWh';
++      el('t-consumption').textContent = number(today.consumption) + ' kWh';
++    } else {
++      show('today-card', false);
++    }
++
++    el('age').textContent = 'Updated ' + clock(reading.timestamp);
++  }
++
++  function banner(message) {
++    var node = el('banner');
++    if (message) {
++      node.textContent = message;
++      node.hidden = false;
++    } else {
++      node.hidden = true;
++    }
++  }
++
++  function describeError(payload) {
++    if (!payload) return '';
++    return payload.detail ? payload.error + ' (' + payload.detail + ')' : payload.error || '';
++  }
++
++  async function load() {
++    var key = token();
++    if (!key) { failing(); return; }
++
++    var headers = { Authorization: 'Bearer ' + key };
++    try {
++      var healthResponse = await fetch('api/health', { headers: headers, cache: 'no-store' });
++      if (healthResponse.status === 401) { failing(); return; }
++      var health = healthResponse.ok ? await healthResponse.json() : null;
++
++      if (health) {
++        el('source').textContent = (health.source || '') + (health.version ? ' · v' + health.version : '');
++        if (health.lastError) {
++          show('error-card', true);
++          el('error-text').textContent = health.lastError;
++        } else {
++          show('error-card', false);
++        }
++        el('age').textContent = health.stale
++          ? 'Reading ' + ago(health.ageSeconds)
++          : 'Live';
++      }
++
++      var snapshotResponse = await fetch('api/snapshot', { headers: headers, cache: 'no-store' });
++      if (snapshotResponse.status === 401) { failing(); return; }
++
++      var payload = await snapshotResponse.json().catch(function () { return null; });
++
++      if (snapshotResponse.ok) {
++        setStatus('Live', 'ok');
++        banner('');
++        render(payload);
++        return;
++      }
++
++      if (payload && payload.stale && payload.lastReading) {
++        // A stale reading is shown, marked, rather than blanking the view.
++        setStatus('Stale', 'warn');
++        banner((payload.error || 'No live reading.') + ' Showing the last reading instead.');
++        render(payload.lastReading);
++        return;
++      }
++
++      setStatus('No reading', 'bad');
++      banner(describeError(payload) || 'The service has no reading yet.');
++      show('cards', false);
++      show('today-card', false);
++    } catch (error) {
++      setStatus('Offline', 'bad');
++      banner('Cannot reach the energy service: ' + (error && error.message ? error.message : error));
++      show('cards', false);
++      show('today-card', false);
++    }
++  }
++
++  function schedule() {
++    window.setTimeout(function () {
++      if (document.visibilityState === 'visible') { load(); }
++      schedule();
++    }, REFRESH_MS);
++  }
++
++  el('token-form').addEventListener('submit', function (event) {
++    event.preventDefault();
++    var value = el('token-input').value.trim();
++    if (!value) return;
++    try {
++      window.localStorage.setItem(TOKEN_KEY, value);
++    } catch (e) {
++      banner('This browser will not store the token.');
++      return;
++    }
++    el('token-input').value = '';
++    load();
++  });
++
++  document.addEventListener('visibilitychange', function () {
++    if (document.visibilityState === 'visible') { load(); }
++  });
++
++  load();
++  schedule();
++})();
++</script>
++</body>
++</html>
+diff --git a/src/main/main.js b/src/main/main.js
+index f462a83..8e7b2bb 100644
+--- a/src/main/main.js
++++ b/src/main/main.js
+@@ -43,6 +43,7 @@ const isDev = process.argv.includes('--dev');
+ let mainWindow = null;
+ const bootStartedAt = Date.now();
+ let services = null;
++let energy = null;
+ 
+ function log(message) {
+   if (isDev || isSmoke) process.stdout.write(`[helios] ${message}\n`);
+@@ -281,6 +282,75 @@ function installGlobalSecurity() {
+   });
+ }
+ 
++
++/* ------------------------------------------------------------ energy service */
++
++/**
++ * The local energy service: reads the inverter on the home network and serves it
++ * over HTTP to Helios Control and to this app's Energy tab.
++ *
++ * Never fatal. A missing inverter, a busy port or a missing adapter must not
++ * stop the console from starting; the failure is logged and the tab explains.
++ *
++ * Settings come from `settings.energy` when present:
++ *   { mode: 'modbus' | 'givtcp' | 'mock', inverterHost, inverterPort,
++ *     givtcpUrl, port, refreshSeconds, staleAfterSeconds, batterySign,
++ *     allowedOrigins, token }
++ * With none of those the service runs in mock mode, so the tab has something
++ * to show before the dongle is configured.
++ */
++async function startEnergy(container) {
++  try {
++    // energy-server.js is an ES module; the main process is CommonJS.
++    const { startEnergyServer } = await import('./energy-server.mjs');
++    const configured = (container.store.get().settings.energy) || {};
++    const service = await startEnergyServer({
++      port: configured.port,
++      mode: configured.mode,
++      inverterHost: configured.inverterHost,
++      inverterPort: configured.inverterPort,
++      givtcpUrl: configured.givtcpUrl,
++      batterySign: configured.batterySign,
++      refreshSeconds: configured.refreshSeconds,
++      staleAfterSeconds: configured.staleAfterSeconds,
++      allowedOrigins: configured.allowedOrigins,
++      token: configured.token || energyToken(),
++      log: { warn: log, log },
++    });
++    const simulated = !configured.inverterHost && !configured.givtcpUrl;
++    log(
++      `energy service on ${service.url}` +
++        (simulated ? ' (mock data: set settings.energy.inverterHost or givtcpUrl to read the inverter)' : '')
++    );
++    return service;
++  } catch (error) {
++    log(`energy service did not start: ${error.message}`);
++    return null;
++  }
++}
++
++/**
++ * A stable token for the energy service, so the Energy tab and Helios Control
++ * only have to be given it once. Kept beside the app's other local state.
++ */
++function energyToken() {
++  const file = path.join(paths.DATA_DIR, 'energy-token.txt');
++  try {
++    const existing = fs.readFileSync(file, 'utf8').trim();
++    if (existing) return existing;
++  } catch {
++    /* first run */
++  }
++  const token = require('node:crypto').randomBytes(24).toString('base64url');
++  try {
++    fs.mkdirSync(paths.DATA_DIR, { recursive: true });
++    fs.writeFileSync(file, token, 'utf8');
++  } catch (error) {
++    log(`energy token could not be saved: ${error.message}`);
++  }
++  return token;
++}
++
+ if (!app.requestSingleInstanceLock() && !isSmoke) {
+   app.quit();
+ } else {
+@@ -304,6 +374,7 @@ if (!app.requestSingleInstanceLock() && !isSmoke) {
+         return;
+       }
+       if (isDev) window.webContents.openDevTools({ mode: 'detach' });
++      energy = await startEnergy(container);
+     } catch (error) {
+       process.stderr.write(`[helios] boot failed: ${error.stack || error.message}\n`);
+       app.exit(1);
+@@ -324,6 +395,14 @@ if (!app.requestSingleInstanceLock() && !isSmoke) {
+       services.mqtt.closeAll();
+       services.alexaAccount.stop();
+     }
++    if (energy) {
++      // Sockets close asynchronously; the process is on its way out anyway.
++      try {
++        energy.close();
++      } catch {
++        /* already closed */
++      }
++    }
+   });
+ }
+ 
+diff --git a/src/renderer/index.html b/src/renderer/index.html
+index 3948eff..c6fed56 100644
+--- a/src/renderer/index.html
++++ b/src/renderer/index.html
+@@ -29,6 +29,7 @@
+ 
+         <nav class="nav" aria-label="Primary">
+           <button class="nav-item" data-nav="dashboard"><span class="nav-glyph">◎</span>Dashboards</button>
++          <button class="nav-item" data-nav="energy"><span class="nav-glyph">⚡</span>Energy</button>
+           <button class="nav-item" data-nav="devices"><span class="nav-glyph">▤</span>Devices</button>
+           <button class="nav-item" data-nav="alexa"><span class="nav-glyph">◉</span>Alexa</button>
+           <button class="nav-item" data-nav="discovery"><span class="nav-glyph">⌖</span>Discovery</button>
+diff --git a/src/renderer/js/app.js b/src/renderer/js/app.js
+index 90362ff..5779e9a 100644
+--- a/src/renderer/js/app.js
++++ b/src/renderer/js/app.js
+@@ -19,6 +19,7 @@ import * as pluginsView from './views/plugins.js';
+ import * as aiView from './views/ai.js';
+ import * as recoveryView from './views/recovery.js';
+ import * as settingsView from './views/settings.js';
++import * as energyView from './views/energy.js';
+ 
+ window.__heliosErrors = [];
+ window.addEventListener('error', (event) => window.__heliosErrors.push(String(event.message || event.error)));
+@@ -28,6 +29,7 @@ window.addEventListener('unhandledrejection', (event) =>
+ 
+ const VIEWS = {
+   dashboard: dashboardView,
++  energy: energyView,
+   devices: devicesView,
+   alexa: alexaView,
+   discovery: discoveryView,
+@@ -40,6 +42,7 @@ const VIEWS = {
+ 
+ const TITLES = {
+   dashboard: 'Dashboards',
++  energy: 'Energy',
+   devices: 'Devices',
+   alexa: 'Alexa',
+   discovery: 'Discovery',
+diff --git a/src/renderer/js/views/energy.js b/src/renderer/js/views/energy.js
+new file mode 100644
+index 0000000..5af36c1
+--- /dev/null
++++ b/src/renderer/js/views/energy.js
+@@ -0,0 +1,104 @@
++/* Energy view: the local inverter service, embedded.
++   The service (energy-server.js) serves its own status page at /view, so this
++   tab embeds it rather than duplicating the dashboard. A webview has its own
++   origin, so the renderer CSP does not apply and the page talks to the energy
++   API directly — no IPC, no token handling in the main process. */
++import { h } from '../util.js';
++import { textInput } from '../ui.js';
++
++const DEFAULT_URL = 'http://127.0.0.1:8484/view';
++const URL_KEY = 'helios.energy.url';
++
++function savedUrl() {
++  try {
++    return localStorage.getItem(URL_KEY) || DEFAULT_URL;
++  } catch {
++    return DEFAULT_URL;
++  }
++}
++
++function rememberUrl(url) {
++  try {
++    localStorage.setItem(URL_KEY, url);
++  } catch {
++    /* storage blocked: the tab still works for this session */
++  }
++}
++
++export function render(host) {
++  let frame = null;
++
++  const input = textInput(savedUrl(), { placeholder: DEFAULT_URL, spellcheck: 'false' });
++  const status = h('div', { class: 'hint' }, 'Loading the local energy service…');
++
++  function mount(url) {
++    if (frame) frame.remove();
++
++    frame = document.createElement('webview');
++    frame.className = 'embed energy-embed';
++    frame.setAttribute('partition', 'helios-embed-energy');
++    frame.setAttribute('src', url);
++    frame.setAttribute('aria-label', 'Live inverter readings');
++    frame.style.width = '100%';
++    frame.style.height = '66vh';
++    frame.style.marginTop = '10px';
++
++    frame.addEventListener('dom-ready', () => {
++      status.textContent = 'Connected to ' + url;
++    });
++    frame.addEventListener('did-fail-load', (event) => {
++      // -3 is an aborted load, which is what pressing Reload causes.
++      if (event.errorCode === -3) return;
++      status.textContent =
++        'Could not load ' + url + '. Is the energy service running? ' +
++        'For a dry run: node energy-server.js --mock (from src/main).';
++    });
++
++    host.append(frame);
++  }
++
++  function load() {
++    const url = input.value.trim() || DEFAULT_URL;
++    input.value = url;
++    rememberUrl(url);
++    status.textContent = 'Loading ' + url;
++    mount(url);
++  }
++
++  host.append(
++    h(
++      'div',
++      { style: { display: 'grid', gap: '6px', marginBottom: '12px' } },
++      h('h1', { style: { margin: 0, fontSize: '20px' } }, 'Energy'),
++      h(
++        'div',
++        { class: 'hint' },
++        'Live inverter readings from the local energy service on this PC. ' +
++          'Reads cost no GivEnergy API calls, and this keeps working when the ' +
++          'cloud allowance is spent.'
++      )
++    ),
++    h(
++      'div',
++      { class: 'row' },
++      input,
++      h('button', { class: 'ghost small', onclick: load }, 'Load'),
++      h('button', { class: 'ghost small', onclick: () => frame && frame.reload() }, 'Reload'),
++      h(
++        'button',
++        {
++          class: 'ghost small',
++          onclick: () => window.open(input.value.trim() || DEFAULT_URL, '_blank', 'noopener'),
++        },
++        'Open in browser'
++      )
++    ),
++    status
++  );
++
++  mount(input.value);
++
++  return () => {
++    if (frame) frame.remove();
++  };
++}
+-- 
+2.43.0
+

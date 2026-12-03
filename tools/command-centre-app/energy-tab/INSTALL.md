@@ -1,108 +1,82 @@
-# Energy tab for Helios Command Centre
+# Energy tab — `energy-tab` branch
 
-Adds a **side tab** that shows live inverter readings from the local energy
-service. Five minutes of pasting, no dependency changes.
+The tab, the nav entry, the title and the service startup are a single commit on
+top of Command Centre's `main` (`6f25771`). It touches only:
 
-## 1. Copy three files
-
-From the Helios Control repo, `tools/command-centre-server/`:
-
-| File | Goes to |
-| --- | --- |
-| `energy-server.js` | `src\main\energy-server.js` |
-| `energy-view.html` | `src\main\energy-view.html` (must sit beside the server) |
-| `energy.js` (this folder) | `src\renderer\js\views\energy.js` |
-
-## 2. Start the service from the main process
-
-In `src\main\main.js`, near the other startup work:
-
-```js
-import { startEnergyServer } from './energy-server.js';
-
-const energy = await startEnergyServer({
-  port: 8484,
-  mode: 'modbus',            // 'mock' to try it without an inverter
-  inverterHost: '192.168.1.50', // the GivEnergy dongle on the LAN
-  staleAfterSeconds: 60,
-});
-// console.log(`Energy service on ${energy.url} token ${energy.token}`);
+```
+src/main/energy-server.mjs        new  (the local inverter service)
+src/main/energy-view.html         new  (the status page it serves)
+src/main/main.js                  +79  start/stop the service, stable token
+src/renderer/index.html           +1   sidebar entry
+src/renderer/js/app.js            +3   view import, VIEWS, TITLES
+src/renderer/js/views/energy.js   new  the Energy view
 ```
 
-and on quit, before the app exits:
-
-```js
-await energy.close();
-```
-
-`src/main/energy-server.js` and `energy-view.html` must be packaged together —
-`build.files` already includes `src/**/*`, so this needs no change. See
-`tools/command-centre-server/README.md` for the register/adapter rules
-(one client on port 8899 only).
-
-## 3. Add the nav button
-
-`src\renderer\index.html`, inside `<nav class="nav">`, after **Dashboards**:
-
-```html
-<button class="nav-item" data-nav="energy"><span class="nav-glyph">⚡</span>Energy</button>
-```
-
-## 4. Register the view
-
-`src\renderer\js\app.js`:
-
-```js
-import * as energyView from './views/energy.js';   // with the other view imports
-```
-
-```js
-const VIEWS = {
-  dashboard: dashboardView,
-  energy: energyView,        // <- add
-  devices: devicesView,
-  ...
-};
-```
-
-```js
-const TITLES = {
-  dashboard: 'Dashboards',
-  energy: 'Energy',          // <- add
-  devices: 'Devices',
-  ...
-};
-```
-
-## 5. First run
+## Apply it as a branch
 
 ```bat
+curl -L -o "%TEMP%\energy-tab.patch" ^
+  https://raw.githubusercontent.com/Hudmebac/HeliosControl/main/tools/command-centre-app/energy-tab/energy-tab.patch
+
 cd /d F:\HeliosCommandCentre
+git status                      rem must be clean
+git checkout -b energy-tab
+git am "%TEMP%\energy-tab.patch"
 npm start
 ```
 
-Open **Energy**. The page asks for the token once — the same token the service
-printed, or the one Helios Control uses — and remembers it. To skip the prompt,
-put it in the URL box:
+Then, if you want it on GitHub:
 
-```
-http://127.0.0.1:8484/view?token=<token>
+```bat
+git push -u origin energy-tab
 ```
 
-That URL field is remembered per machine, so a second PC can point at
-`http://192.168.1.10:8484/view` instead.
+If `git am` complains about identity, set it once:
+`git config user.name "Hudmebac"` / `git config user.email "you@example.com"`.
 
-## What the tab shows
+## What happens on start
 
-Home, solar, grid and battery power; today's totals; and the service's own
-health (source, age of the reading, last error). It refreshes every 5 s and
-marks a stale reading with a banner instead of blanking.
+- The service listens on `0.0.0.0:8484` (LAN-visible, bearer token required).
+- **Mock mode until configured** — with no `settings.energy.inverterHost` or
+  `givtcpUrl` the numbers are simulated, so the tab has something to show. The
+  log says so on every start.
+- The token is generated once and kept in `data/energy-token.txt` (override the
+  data directory with `HELIOS_DATA_DIR`). The Energy tab asks for it once.
+- Failures are logged, never fatal: a busy port or a missing adapter still lets
+  Commands Centre open.
 
-## If it is blank
+## Turn on real readings
+
+Add to the app's settings (`data/state.json`, key `settings.energy`):
+
+```json
+"energy": {
+  "inverterHost": "192.168.1.50",
+  "mode": "modbus",
+  "port": 8484,
+  "refreshSeconds": 15
+}
+```
+
+or, if GivTCP already owns the dongle:
+
+```json
+"energy": { "givtcpUrl": "http://192.168.1.50:8099", "mode": "givtcp" }
+```
+
+Only one client may talk to port 8899: stop GivTCP if you use `modbus`.
+
+## Pointing Helios Control at it
+
+Settings → Data Source → Command Centre, address `http://<pc-ip>:8484`, token
+from `data/energy-token.txt`. From outside the house, put a tunnel in front of
+8484 (Cloudflare Tunnel or Tailscale) and use the tunnel's HTTPS address.
+
+## If the tab is blank
 
 | Symptom | Cause |
 | --- | --- |
-| "Could not load …" | Service not started, or the port differs from `port:` above |
-| Token prompt keeps returning | Token mismatch — copy it again from the service output |
-| `500` in the frame | `energy-view.html` is not next to `energy-server.js` |
-| Frame loads, no numbers | Inverter not answering — check the service's console output |
+| "Could not load …" | Service did not start — check the log line, and that 8484 is free |
+| Token prompt returns | Token differs from `data/energy-token.txt` |
+| `500` in the frame | `energy-view.html` was not copied beside the server |
+| Numbers never change | Simulated data — no inverter configured yet |
