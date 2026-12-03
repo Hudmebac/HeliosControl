@@ -87,6 +87,22 @@ or, if GivTCP already owns the dongle:
 
 Only one client may talk to port 8899: stop GivTCP if you use `modbus`.
 
+### Schedules (timed charge / discharge / export) read locally
+
+Helios Control asks these pages' schedules from the cloud, which is what a
+throttled key blocks. Command Centre can answer instead, but only through
+GivTCP — the Modbus source supplies live readings and nothing else:
+
+- GivTCP running on the PC with its web API reachable, e.g.
+  `http://127.0.0.1:8099` (set `givtcpUrl` above rather than `inverterHost`);
+- `inverterSerial` set, so the serial is known before any cloud call succeeds.
+
+With that, `/api/presets/timed-charge`, `/api/presets/timed-discharge` and
+`/api/presets/timed-export` return the same shape as GivEnergy's own presets
+endpoint, and the pages use them when the cloud refuses. Without GivTCP the
+service answers `501` and the app falls back to the cloud for those pages.
+Saving a schedule still goes to the cloud in this version.
+
 From outside the house, put a tunnel in front of 8484 (Cloudflare Tunnel or
 Tailscale) and use the tunnel's HTTPS address in Helios Control.
 

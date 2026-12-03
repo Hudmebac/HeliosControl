@@ -9,7 +9,7 @@
  * See docs/command-centre-contract.md for the endpoints this expects.
  */
 
-import type { RealTimeData } from "@/lib/types";
+import type { InverterPresetId, PresetSettings, RealTimeData } from "@/lib/types";
 
 export interface CommandCentreConfig {
   /** Base URL of the service, e.g. http://192.168.1.10:8080 */
@@ -135,6 +135,27 @@ function describeFailure(status: number, body: unknown): CommandCentreError {
   return new CommandCentreError(
     `Command Centre returned ${status}${detail ? `: ${detail}` : ""}.`
   );
+}
+
+/**
+ * A charge/discharge/export schedule, read from the local service.
+ *
+ * GivEnergy only exposes presets through its cloud API, so a throttled key used
+ * to leave these pages empty. Command Centre reads the same registers through
+ * GivTCP on the home PC, and answers in the same shape.
+ */
+export async function getLocalPreset(
+  config: CommandCentreConfig,
+  presetId: InverterPresetId
+): Promise<PresetSettings> {
+  const { status, ok, body } = await requestRaw(config, `/api/presets/${presetId}`);
+  if (!ok) throw describeFailure(status, body);
+
+  const data = (body as { data?: PresetSettings } | null)?.data;
+  if (!data || typeof data.enabled !== "boolean" || !Array.isArray(data.slots)) {
+    throw new CommandCentreError("Command Centre replied without a schedule.");
+  }
+  return data;
 }
 
 export async function getCommandCentreHealth(

@@ -409,3 +409,87 @@ test('readings from a different inverter are refused when a serial is pinned', a
     await service.close();
   }
 });
+
+test('schedules are served from GivTCP, in the shape the cloud uses', async () => {
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        result: {
+          Charge_start_time_slot_1: '00:30:00',
+          Charge_end_time_slot_1: '04:30:00',
+          Charge_target_soc_1: 100,
+          Charge_start_time_slot_2: '13:00',
+          Charge_end_time_slot_2: '14:00',
+          Charge_target_soc_2: 80,
+          Charge_enable: true,
+          Discharge_start_time_slot_1: '16:00',
+          Discharge_end_time_slot_1: '19:00',
+          Discharge_target_soc_1: 20,
+          Disable_Discharge: false,
+        },
+      })
+    );
+  });
+  const port = await new Promise((resolve) =>
+    server.listen(0, '127.0.0.1', () => resolve(server.address().port))
+  );
+
+  const energy = await startEnergyServer({
+    port: 0,
+    host: '127.0.0.1',
+    token: TOKEN,
+    mode: 'givtcp',
+    givtcpUrl: `http://127.0.0.1:${port}`,
+    refreshSeconds: 60,
+    log: { warn() {}, log() {} },
+  });
+
+  const get = (path) =>
+    fetch(`${energy.url}${path}`, { headers: { Authorization: `Bearer ${TOKEN}` } });
+
+  try {
+    const charge = await (await get('/api/presets/timed-charge')).json();
+    assert.deepEqual(charge.data, {
+      enabled: true,
+      slots: [
+        { start_time: '00:30', end_time: '04:30', percent_limit: 100 },
+        { start_time: '13:00', end_time: '14:00', percent_limit: 80 },
+      ],
+    });
+    assert.equal(charge.source, 'givtcp');
+
+    // Timed export is the discharge register set, which is how GivEnergy models it.
+    const exported = await (await get('/api/presets/timed-export')).json();
+    assert.deepEqual(exported.data.slots, [
+      { start_time: '16:00', end_time: '19:00', percent_limit: 20 },
+    ]);
+
+    const unknown = await get('/api/presets/battery-options');
+    assert.equal(unknown.status, 404);
+  } finally {
+    await energy.close();
+    server.close();
+  }
+});
+
+test('a service without GivTCP says schedules cannot be read, and does not invent them', async () => {
+  const energy = await startEnergyServer({
+    port: 0,
+    host: '127.0.0.1',
+    token: TOKEN,
+    mode: 'mock',
+    refreshSeconds: 60,
+    log: { warn() {}, log() {} },
+  });
+  try {
+    const response = await fetch(`${energy.url}/api/presets/timed-charge`, {
+      headers: { Authorization: `Bearer ${TOKEN}` },
+    });
+    assert.equal(response.status, 501);
+    const body = await response.json();
+    assert.match(body.error, /GivTCP/);
+  } finally {
+    await energy.close();
+  }
+});

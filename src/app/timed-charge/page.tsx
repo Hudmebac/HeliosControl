@@ -6,6 +6,9 @@ import Link from 'next/link';
 import { useApiKey } from "@/hooks/use-api-key";
 import { useToast } from "@/hooks/use-toast";
 import { _fetchGivEnergyAPI } from "@/lib/givenergy";
+import { ApiBudgetExceededError } from "@/lib/api-cache";
+import { getLocalPreset } from "@/lib/command-centre";
+import { getDataSourceSnapshot } from "@/hooks/use-data-source";
 import type { NamedPreset, PresetSettings, InverterPresetId, RawPresetResponse, PresetSlot } from '@/lib/types';
 import { useLocalStorageBatterySchedules } from '@/hooks/use-local-storage-battery-schedules';
 
@@ -177,6 +180,23 @@ export default function InverterPresetsPage() {
         setCurrentDeviceValues(prev => ({ ...prev, [presetId]: settings }));
         return settings;
     } catch (error) {
+        // A refused cloud read is exactly when Command Centre should answer: the
+        // schedule lives in the inverter, and GivTCP on the PC already reads it.
+        if (error instanceof ApiBudgetExceededError) {
+            const source = getDataSourceSnapshot();
+            if (source.baseUrl.trim()) {
+                try {
+                    const local = await getLocalPreset(
+                        { baseUrl: source.baseUrl, token: source.token },
+                        presetId
+                    );
+                    setCurrentDeviceValues(prev => ({ ...prev, [presetId]: local }));
+                    return local;
+                } catch (localError) {
+                    console.error(`Command Centre could not supply ${presetId}:`, localError);
+                }
+            }
+        }
         console.error(`Failed to fetch current device preset for ${presetId}:`, error);
         toast({ variant: "destructive", title: "Fetch Error", description: `Could not load ${PRESET_CONFIG[presetId].title} settings from inverter.` });
         setCurrentDeviceValues(prev => ({ ...prev, [presetId]: null }));

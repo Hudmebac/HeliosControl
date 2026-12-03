@@ -165,3 +165,22 @@ The token is held in the browser's local storage so the away-from-home view can
 reach the service. That makes it a bearer credential: use HTTPS on the tunnel,
 keep the token long and random, and rotate it in Command Centre if a device is
 lost.
+
+## Schedules: `GET /api/presets/{presetId}`
+
+`presetId` is `timed-charge`, `timed-discharge` or `timed-export`. The answer
+mirrors GivEnergy's own preset endpoint, so a client can use either source
+without a second code path:
+
+```json
+{ "data": { "enabled": true, "slots": [
+  { "start_time": "00:30", "end_time": "04:30", "percent_limit": 100 }
+] }, "source": "givtcp" }
+```
+
+- `501` when the service cannot read schedules — the Modbus source supplies live
+  readings only, and a mock service never invents a schedule.
+- `404` for any other presetId.
+- `502` when GivTCP itself fails; the body names the detail.
+- Reads only. Writing a schedule back to the inverter is not part of this
+  contract yet, so a client that edits schedules must use the cloud.

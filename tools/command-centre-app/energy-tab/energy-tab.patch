@@ -1,4 +1,4 @@
-From 5462e3df474a58114dcc0d5b0477d1c27d4a8a83 Mon Sep 17 00:00:00 2001
+From 923f0d54d4ab21a9bb4e4917901929b33c1e5c9f Mon Sep 17 00:00:00 2001
 From: heliosheggie <heliosheggie@gmail.com>
 Date: Thu, 3 Dec 2026 20:49:48 +0000
 Subject: [PATCH] feat(energy): add the Energy side tab and the local energy
@@ -25,8 +25,8 @@ file with ES module syntax warns on every boot.
 Generated with Codebuff 🤖
 Co-Authored-By: Codebuff <noreply@codebuff.com>
 ---
- src/main/energy-server.mjs      | 895 ++++++++++++++++++++++++++++++++
- src/main/energy-view.html       | 378 ++++++++++++++
+ src/main/energy-server.mjs      | 993 ++++++++++++++++++++++++++++++++
+ src/main/energy-view.html       | 378 ++++++++++++
  src/main/ipc.js                 |   8 +
  src/main/main.js                |  84 +++
  src/main/preload.js             |   3 +
@@ -34,17 +34,17 @@ Co-Authored-By: Codebuff <noreply@codebuff.com>
  src/renderer/js/api.js          |   3 +
  src/renderer/js/app.js          |   3 +
  src/renderer/js/views/energy.js |  78 +++
- 9 files changed, 1453 insertions(+)
+ 9 files changed, 1551 insertions(+)
  create mode 100644 src/main/energy-server.mjs
  create mode 100644 src/main/energy-view.html
  create mode 100644 src/renderer/js/views/energy.js
 
 diff --git a/src/main/energy-server.mjs b/src/main/energy-server.mjs
 new file mode 100644
-index 0000000..0d9c264
+index 0000000..c0a4a05
 --- /dev/null
 +++ b/src/main/energy-server.mjs
-@@ -0,0 +1,895 @@
+@@ -0,0 +1,993 @@
 +#!/usr/bin/env node
 +import * as nodeFs from 'node:fs/promises';
 +/**
@@ -314,6 +314,58 @@ index 0000000..0d9c264
 +// Source: GivTCP REST (port 8099)
 +// ---------------------------------------------------------------------------
 +
++const PRESET_IDS = ['timed-charge', 'timed-discharge', 'timed-export'];
++
++/** GivTCP reports times as "00:30", "00:30:00" or 30 (minutes), depending on build. */
++function toHhMm(value) {
++  if (value === null || value === undefined) return '00:00';
++  const text = String(value).trim();
++  const colon = /^(\d{1,2}):(\d{2})/.exec(text);
++  if (colon) return `${colon[1].padStart(2, '0')}:${colon[2]}`;
++  if (/^\d{1,4}$/.test(text)) {
++    const padded = text.padStart(4, '0');
++    return `${padded.slice(0, 2)}:${padded.slice(2)}`;
++  }
++  return '00:00';
++}
++
++function truthy(value) {
++  if (typeof value === 'boolean') return value;
++  if (typeof value === 'number') return value !== 0;
++  const text = String(value ?? '').trim().toLowerCase();
++  return text === 'true' || text === '1' || text === 'on' || text === 'enabled';
++}
++
++/**
++ * The cloud's three presets from GivTCP's register dump.
++ *
++ * Charge slots and discharge slots are separate register sets; "timed export" is
++ * the discharge set with export enabled, which is how GivEnergy models it too.
++ */
++function presetsFromGivTcp(result, presetId) {
++  const kind = presetId === 'timed-charge' ? 'charge' : 'discharge';
++  const slots = [];
++
++  for (const n of [1, 2, 3]) {
++    const start = findKey(result, [`${kind}_start_time_slot_${n}`]);
++    const end = findKey(result, [`${kind}_end_time_slot_${n}`]);
++    if (start === undefined && end === undefined) continue;
++    const percent = num(
++      findKey(result, [`${kind}_target_soc_${n}`, `${kind}_target_soc_slot_${n}`])
++    );
++    slots.push({
++      start_time: toHhMm(start),
++      end_time: toHhMm(end),
++      percent_limit: percent === null || percent === undefined ? 100 : percent,
++    });
++  }
++
++  return {
++    enabled: truthy(findKey(result, [`${kind}_enable`, `enable_${kind}`])),
++    slots,
++  };
++}
++
 +function createGivTcpSource(settings) {
 +  const base = String(settings.givtcpUrl ?? '').replace(/\/+$/, '');
 +
@@ -343,6 +395,11 @@ index 0000000..0d9c264
 +
 +  return {
 +    source: 'givtcp',
++    async readPresets(presetId) {
++      // Same /readData dump the live readings use: no extra inverter traffic.
++      const body = await fetchReadData();
++      return presetsFromGivTcp(body?.result ?? body, presetId);
++    },
 +    async read() {
 +      const body = await fetchReadData();
 +      const result = body?.result ?? body;
@@ -551,8 +608,16 @@ index 0000000..0d9c264
 +// ---------------------------------------------------------------------------
 +
 +function resolveConfig(config) {
++  // Never simulate by default. A service with nothing configured must refuse to
++  // start rather than serve invented numbers that look like the real inverter;
++  // simulation has to be asked for (--mock, or mode: 'mock').
 +  const mode =
-+    config.mode ?? (config.inverterHost ? 'modbus' : config.givtcpUrl ? 'givtcp' : 'mock');
++    config.mode ?? (config.inverterHost ? 'modbus' : config.givtcpUrl ? 'givtcp' : null);
++  if (!mode) {
++    throw new Error(
++      'No inverter configured: set inverterHost (modbus) or givtcpUrl, or pass --mock explicitly for simulated data.'
++    );
++  }
 +  const refreshSeconds = clamp(config.refreshSeconds ?? DEFAULT_REFRESH_SECONDS, 2, 3600);
 +
 +  return {
@@ -573,6 +638,9 @@ index 0000000..0d9c264
 +      1,
 +      86_400
 +    ),
++    // Pin the inverter: readings from any other serial (a second inverter on the
++    // LAN, or a simulated source) are refused instead of shown as yours.
++    inverterSerial: config.inverterSerial ? String(config.inverterSerial).trim() : null,
 +    mock: config.mock ?? {},
 +    log: config.log ?? console,
 +  };
@@ -655,6 +723,12 @@ index 0000000..0d9c264
 +    refreshing = (async () => {
 +      try {
 +        const reading = await source.read();
++        const expected = settings.inverterSerial;
++        if (expected && String(reading?.serial ?? '').trim() !== expected) {
++          throw new Error(
++            `reading came from inverter ${reading?.serial || 'unknown'}, not ${expected}`
++          );
++        }
 +        state.reading = reading;
 +        state.snapshot = toContract(reading);
 +        state.lastOkAt = Date.now();
@@ -778,6 +852,30 @@ index 0000000..0d9c264
 +
 +    if (pathname === '/api/health') {
 +      sendJson(res, 200, health());
++      return;
++    }
++
++    if (pathname.startsWith('/api/presets/')) {
++      const presetId = pathname.slice('/api/presets/'.length);
++      if (!PRESET_IDS.includes(presetId)) {
++        sendJson(res, 404, { error: `Unknown preset "${presetId}".` });
++        return;
++      }
++      if (typeof source.readPresets !== 'function') {
++        sendJson(res, 501, {
++          error:
++            'This service cannot read schedules from its current source. Preset reads need GivTCP (settings.energy.givtcpUrl); the Modbus source only supplies live readings.',
++        });
++        return;
++      }
++      try {
++        sendJson(res, 200, { data: await source.readPresets(presetId), source: source.source });
++      } catch (error) {
++        sendJson(res, 502, {
++          error: `Could not read ${presetId} from GivTCP.`,
++          detail: error instanceof Error ? error.message : String(error),
++        });
++      }
 +      return;
 +    }
 +

@@ -267,6 +267,58 @@ function createMockSource(settings) {
 // Source: GivTCP REST (port 8099)
 // ---------------------------------------------------------------------------
 
+const PRESET_IDS = ['timed-charge', 'timed-discharge', 'timed-export'];
+
+/** GivTCP reports times as "00:30", "00:30:00" or 30 (minutes), depending on build. */
+function toHhMm(value) {
+  if (value === null || value === undefined) return '00:00';
+  const text = String(value).trim();
+  const colon = /^(\d{1,2}):(\d{2})/.exec(text);
+  if (colon) return `${colon[1].padStart(2, '0')}:${colon[2]}`;
+  if (/^\d{1,4}$/.test(text)) {
+    const padded = text.padStart(4, '0');
+    return `${padded.slice(0, 2)}:${padded.slice(2)}`;
+  }
+  return '00:00';
+}
+
+function truthy(value) {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') return value !== 0;
+  const text = String(value ?? '').trim().toLowerCase();
+  return text === 'true' || text === '1' || text === 'on' || text === 'enabled';
+}
+
+/**
+ * The cloud's three presets from GivTCP's register dump.
+ *
+ * Charge slots and discharge slots are separate register sets; "timed export" is
+ * the discharge set with export enabled, which is how GivEnergy models it too.
+ */
+function presetsFromGivTcp(result, presetId) {
+  const kind = presetId === 'timed-charge' ? 'charge' : 'discharge';
+  const slots = [];
+
+  for (const n of [1, 2, 3]) {
+    const start = findKey(result, [`${kind}_start_time_slot_${n}`]);
+    const end = findKey(result, [`${kind}_end_time_slot_${n}`]);
+    if (start === undefined && end === undefined) continue;
+    const percent = num(
+      findKey(result, [`${kind}_target_soc_${n}`, `${kind}_target_soc_slot_${n}`])
+    );
+    slots.push({
+      start_time: toHhMm(start),
+      end_time: toHhMm(end),
+      percent_limit: percent === null || percent === undefined ? 100 : percent,
+    });
+  }
+
+  return {
+    enabled: truthy(findKey(result, [`${kind}_enable`, `enable_${kind}`])),
+    slots,
+  };
+}
+
 function createGivTcpSource(settings) {
   const base = String(settings.givtcpUrl ?? '').replace(/\/+$/, '');
 
@@ -296,6 +348,11 @@ function createGivTcpSource(settings) {
 
   return {
     source: 'givtcp',
+    async readPresets(presetId) {
+      // Same /readData dump the live readings use: no extra inverter traffic.
+      const body = await fetchReadData();
+      return presetsFromGivTcp(body?.result ?? body, presetId);
+    },
     async read() {
       const body = await fetchReadData();
       const result = body?.result ?? body;
@@ -748,6 +805,30 @@ export function createEnergyServer(config = {}) {
 
     if (pathname === '/api/health') {
       sendJson(res, 200, health());
+      return;
+    }
+
+    if (pathname.startsWith('/api/presets/')) {
+      const presetId = pathname.slice('/api/presets/'.length);
+      if (!PRESET_IDS.includes(presetId)) {
+        sendJson(res, 404, { error: `Unknown preset "${presetId}".` });
+        return;
+      }
+      if (typeof source.readPresets !== 'function') {
+        sendJson(res, 501, {
+          error:
+            'This service cannot read schedules from its current source. Preset reads need GivTCP (settings.energy.givtcpUrl); the Modbus source only supplies live readings.',
+        });
+        return;
+      }
+      try {
+        sendJson(res, 200, { data: await source.readPresets(presetId), source: source.source });
+      } catch (error) {
+        sendJson(res, 502, {
+          error: `Could not read ${presetId} from GivTCP.`,
+          detail: error instanceof Error ? error.message : String(error),
+        });
+      }
       return;
     }
 
