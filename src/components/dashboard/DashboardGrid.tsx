@@ -9,6 +9,7 @@ import type { BatteryStatus, Metric, RealTimeData, EVChargerStatus as EVChargerS
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { Card, CardContent } from "@/components/ui/card";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 
 interface DashboardGridProps {
   apiKey: string;
@@ -416,7 +417,7 @@ function getEVChargerCardDetails(
 
 export function DashboardGrid({ apiKey }: DashboardGridProps) {
   // Device identifiers come from the shared store, so a refresh is three calls.
-  const { data, isLoading, error, refetch } = useGivEnergyData(apiKey);
+  const { data, isLoading, error, refetch, stale } = useGivEnergyData(apiKey);
 
   if (error && !data) {
     return (
@@ -500,6 +501,19 @@ export function DashboardGrid({ apiKey }: DashboardGridProps) {
 
   return (
     <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+      {stale && (
+        <div className="md:col-span-3">
+          <Alert className="border-amber-500/50 bg-amber-50 text-amber-900 dark:bg-amber-950/30 dark:text-amber-200 [&>svg]:text-amber-600">
+            <AlertTriangle className="h-4 w-4" />
+            <AlertTitle>Showing the last reading</AlertTitle>
+            <AlertDescription>
+              {stale.message}
+              {` Last updated at ${new Date(data.timestamp).toLocaleTimeString()}.`}
+              {stale.cause ? ` (${stale.cause})` : ""}
+            </AlertDescription>
+          </Alert>
+        </div>
+      )}
       <div className="md:col-span-2 space-y-4 flex flex-col">
         {data && <EnergyFlowVisual data={data} />}
         {evDetails && (

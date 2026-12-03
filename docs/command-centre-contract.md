@@ -114,6 +114,27 @@ Helios Control validates that `battery.percentage` is a number and that `grid`
 and `homeConsumption` exist, and rejects anything else with a clear message
 rather than rendering a blank dashboard.
 
+### When there is no live reading
+
+If the reading is older than the service is willing to call live, answer:
+
+```
+503 Service Unavailable
+{
+  "error": "No live reading from the inverter; the last one is 4 minutes old.",
+  "detail": "Inverter connection lost: socket hang up",
+  "stale": true,
+  "ageSeconds": 240,
+  "lastReading": { ...the snapshot above... }
+}
+```
+
+`lastReading.timestamp` must stay the time the inverter produced it; never
+re-stamp it as now. Helios Control treats this as **stale data, not an error**:
+it renders `lastReading` with a "showing the last reading" banner, so a brief
+inverter outage does not blank the dashboard. Without `stale: true` and a
+`lastReading` that looks like a snapshot, a 503 is shown as an error.
+
 ## Polling
 
 Helios Control polls `/api/snapshot` at the interval chosen in Settings

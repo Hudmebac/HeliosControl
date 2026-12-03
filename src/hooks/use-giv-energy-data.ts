@@ -9,7 +9,12 @@ import { useApiKey } from "@/hooks/use-api-key";
 import { appEventBus, REFRESH_DASHBOARD_EVENT, DATA_FETCH_COMPLETED_EVENT } from "@/lib/event-bus";
 import { ApiBudgetExceededError } from "@/lib/api-cache";
 import { isBudgetExhausted, suggestedRefreshIntervalSec } from "@/lib/api-usage";
-import { getCommandCentreSnapshot, CommandCentreError } from "@/lib/command-centre";
+import {
+  getCommandCentreSnapshot,
+  CommandCentreError,
+  type CommandCentreSnapshot,
+  type StaleReading,
+} from "@/lib/command-centre";
 import { useDataSource, isUsingCommandCentre } from "@/hooks/use-data-source";
 
 const HIGH_CONSUMPTION_THRESHOLD = 2.5; // kW from grid
@@ -29,6 +34,7 @@ export function useGivEnergyData(apiKey: string | null) {
   const [data, setData] = useState<RealTimeData | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [stale, setStale] = useState<StaleReading | null>(null);
   const { toast } = useToast();
   const { refreshInterval, isSettingsLoaded } = useAppSettings();
   const { inverterSerial, evChargerId, batteryNominalCapacityKWh, isLoadingApiKey } = useApiKey();
@@ -67,7 +73,15 @@ export function useGivEnergyData(apiKey: string | null) {
           );
       setData(newData);
 
+      // A stale reading still comes back as data; say so rather than passing it
+      // off as a fresh one.
+      const staleInfo = viaCommandCentre
+        ? (newData as CommandCentreSnapshot).stale ?? null
+        : null;
+      setStale(staleInfo);
+
       if (
+        !staleInfo &&
         newData.grid.flow === 'importing' &&
         typeof newData.grid.value === 'number' &&
         newData.grid.value > HIGH_CONSUMPTION_THRESHOLD &&
@@ -83,8 +97,8 @@ export function useGivEnergyData(apiKey: string | null) {
       }
       if (isManualRefresh) {
         toast({
-          title: "Dashboard Refreshed",
-          description: "Data has been updated.",
+          title: staleInfo ? "Showing the Last Reading" : "Dashboard Refreshed",
+          description: staleInfo ? staleInfo.message : "Data has been updated.",
           duration: 3000,
         });
       }
@@ -101,6 +115,11 @@ export function useGivEnergyData(apiKey: string | null) {
       }
       console.error("Error in useGivEnergyData runCycle:", e);
       setError(errorMessage);
+      if (viaCommandCentre) {
+        // The service could not be asked, so what is still on screen is the
+        // last reading we managed to fetch. Say that instead of going blank.
+        setStale({ message: errorMessage });
+      }
       if (isManualRefresh) {
         toast({
           title: "Refresh Failed",
@@ -230,5 +249,5 @@ export function useGivEnergyData(apiKey: string | null) {
     }
   }, []);
 
-  return { data, isLoading, error, refetch };
+  return { data, isLoading, error, refetch, stale };
 }

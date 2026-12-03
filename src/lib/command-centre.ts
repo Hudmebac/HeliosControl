@@ -32,6 +32,23 @@ export interface CommandCentreHealth {
   version?: string;
 }
 
+/**
+ * Why a reading is being shown even though there is no live data.
+ *
+ * Command Centre answers `/api/snapshot` with 503 once its last reading is too
+ * old, and includes that reading. That is a stale dashboard, not a broken one:
+ * the app shows the numbers with a banner rather than blanking the screen.
+ */
+export interface StaleReading {
+  /** A sentence to show the user. */
+  message: string;
+  /** The underlying failure, when it is known. */
+  cause?: string;
+}
+
+/** A snapshot that may carry a staleness marker. */
+export type CommandCentreSnapshot = RealTimeData & { stale?: StaleReading };
+
 const REQUEST_TIMEOUT_MS = 8000;
 
 export function normaliseBaseUrl(baseUrl: string): string {
@@ -42,7 +59,17 @@ export function isCommandCentreConfigured(config: CommandCentreConfig): boolean 
   return normaliseBaseUrl(config.baseUrl).length > 0;
 }
 
-async function request<T>(config: CommandCentreConfig, path: string): Promise<T> {
+interface RawResponse {
+  status: number;
+  ok: boolean;
+  body: unknown;
+}
+
+/** One request, with the status kept so callers can interpret a 503. */
+async function requestRaw(
+  config: CommandCentreConfig,
+  path: string
+): Promise<RawResponse> {
   const base = normaliseBaseUrl(config.baseUrl);
   if (!base) {
     throw new CommandCentreError("No Command Centre address is configured.");
@@ -78,30 +105,65 @@ async function request<T>(config: CommandCentreConfig, path: string): Promise<T>
     throw new CommandCentreError("Command Centre rejected the access token.");
   }
 
-  if (!response.ok) {
-    let detail = "";
-    try {
-      const body = await response.json();
-      detail = body?.error ?? body?.message ?? "";
-    } catch {
-      /* non-JSON error body */
-    }
+  // A non-JSON error body should not hide the status, so only a successful
+  // response is held to the "must be JSON" rule.
+  let body: unknown = null;
+  try {
+    body = await response.json();
+  } catch {
+    body = null;
+  }
+
+  if (response.ok && body === null) {
     throw new CommandCentreError(
-      `Command Centre returned ${response.status}${detail ? `: ${detail}` : ""}.`
+      "Command Centre returned a response that was not valid JSON."
     );
   }
 
-  try {
-    return (await response.json()) as T;
-  } catch {
-    throw new CommandCentreError("Command Centre returned a response that was not valid JSON.");
-  }
+  return { status: response.status, ok: response.ok, body };
+}
+
+function describeFailure(status: number, body: unknown): CommandCentreError {
+  const record = body as { error?: unknown; message?: unknown } | null;
+  const detail =
+    typeof record?.error === "string"
+      ? record.error
+      : typeof record?.message === "string"
+        ? record.message
+        : "";
+
+  return new CommandCentreError(
+    `Command Centre returned ${status}${detail ? `: ${detail}` : ""}.`
+  );
 }
 
 export async function getCommandCentreHealth(
   config: CommandCentreConfig
 ): Promise<CommandCentreHealth> {
-  return request<CommandCentreHealth>(config, "/api/health");
+  const { status, ok, body } = await requestRaw(config, "/api/health");
+  if (!ok) throw describeFailure(status, body);
+  return body as CommandCentreHealth;
+}
+
+function looksLikeReading(value: unknown): value is RealTimeData {
+  const data = value as RealTimeData | null | undefined;
+  return (
+    !!data &&
+    typeof data === "object" &&
+    typeof data.battery?.percentage === "number" &&
+    data.grid !== undefined &&
+    data.homeConsumption !== undefined
+  );
+}
+
+/** The service may omit the EV charger when there is none; keep the UI shape stable. */
+function unavailableEvCharger(): RealTimeData["evCharger"] {
+  return {
+    value: "N/A",
+    unit: "kW",
+    status: "Status Unknown",
+    rawStatus: "unavailable",
+  };
 }
 
 /**
@@ -110,37 +172,49 @@ export async function getCommandCentreHealth(
  * Rejects if the payload does not look like a snapshot, so a misconfigured
  * address that returns an HTML page is reported clearly instead of rendering
  * an empty dashboard.
+ *
+ * A stale reading is *not* an error: Command Centre sends 503 with the last
+ * reading attached, and that comes back marked `stale` so the dashboard can
+ * keep showing it with a banner.
  */
 export async function getCommandCentreSnapshot(
   config: CommandCentreConfig
-): Promise<RealTimeData> {
-  const data = await request<RealTimeData>(config, "/api/snapshot");
+): Promise<CommandCentreSnapshot> {
+  const { status, ok, body } = await requestRaw(config, "/api/snapshot");
 
-  const looksValid =
-    data &&
-    typeof data === "object" &&
-    typeof data.battery?.percentage === "number" &&
-    data.grid !== undefined &&
-    data.homeConsumption !== undefined;
+  if (!ok) {
+    const payload = (body ?? {}) as {
+      stale?: boolean;
+      error?: string;
+      detail?: string;
+      lastReading?: unknown;
+    };
+    const lastReading = payload.lastReading;
 
-  if (!looksValid) {
+    if (status === 503 && payload.stale === true && looksLikeReading(lastReading)) {
+      return {
+        ...lastReading,
+        evCharger: lastReading.evCharger ?? unavailableEvCharger(),
+        stale: {
+          message: payload.error ?? "Command Centre has no live reading from the inverter.",
+          cause: payload.detail,
+        },
+      };
+    }
+
+    throw describeFailure(status, body);
+  }
+
+  const data = body as RealTimeData;
+
+  if (!looksLikeReading(data)) {
     throw new CommandCentreError(
       "Command Centre replied, but not with a live snapshot. Check the address points at Helios Command Centre and not another service."
     );
   }
 
-  // The service may omit the EV charger when there is none; keep the UI shape stable.
-  if (!data.evCharger) {
-    return {
-      ...data,
-      evCharger: {
-        value: "N/A",
-        unit: "kW",
-        status: "Status Unknown",
-        rawStatus: "unavailable",
-      },
-    };
-  }
-
-  return data;
+  return {
+    ...data,
+    evCharger: data.evCharger ?? unavailableEvCharger(),
+  };
 }

@@ -127,6 +127,26 @@ function createMockServer({ token = 'good-token', behaviour = 'ok' } = {}) {
     }
 
     if (req.url === '/api/snapshot') {
+      if (behaviour === 'stale') {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: 'No live reading from the inverter; the last one is 4 minutes old.',
+            detail: 'Inverter connection lost: socket hang up',
+            stale: true,
+            ageSeconds: 240,
+            lastReading: SNAPSHOT,
+          })
+        );
+        return;
+      }
+      if (behaviour === 'stale-broken') {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({ stale: true, ageSeconds: 240, lastReading: { hello: 'world' } })
+        );
+        return;
+      }
       if (behaviour === 'html') {
         res.writeHead(200, { 'Content-Type': 'text/html' });
         res.end('<html><body>Not the service you are looking for</body></html>');
@@ -286,6 +306,35 @@ test('a server error surfaces the status and detail', async () => {
     await assert.rejects(
       () => client.getCommandCentreSnapshot({ baseUrl, token: 'good-token' }),
       /returned 500: inverter unreachable/i
+    );
+  });
+});
+
+test('a stale reading comes back as data marked stale, not as an error', async () => {
+  const client = await loadClient();
+
+  await withMock({ behaviour: 'stale' }, async ({ baseUrl }) => {
+    const data = await client.getCommandCentreSnapshot({ baseUrl, token: 'good-token' });
+
+    assert.equal(data.battery.percentage, 76);
+    assert.equal(data.grid.flow, 'importing');
+    assert.match(data.stale.message, /No live reading from the inverter/i);
+    assert.match(data.stale.message, /4 minutes old/i);
+    assert.equal(data.stale.cause, 'Inverter connection lost: socket hang up');
+
+    // The reading keeps the time the inverter produced it, not the time it was
+    // served, so the banner can say how old it is.
+    assert.equal(data.timestamp, SNAPSHOT.timestamp);
+  });
+});
+
+test('a 503 without a usable reading is still an error', async () => {
+  const client = await loadClient();
+
+  await withMock({ behaviour: 'stale-broken' }, async ({ baseUrl }) => {
+    await assert.rejects(
+      () => client.getCommandCentreSnapshot({ baseUrl, token: 'good-token' }),
+      /returned 503/i
     );
   });
 });
