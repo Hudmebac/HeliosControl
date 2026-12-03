@@ -1,0 +1,853 @@
+#!/usr/bin/env node
+/**
+ * Helios Command Centre - energy HTTP service.
+ *
+ * Serves the inverter's live reading over HTTP/JSON so Helios Control can show
+ * it at home or away. Runs inside Command Centre's main process, or standalone
+ * from the command line. See docs/command-centre-contract.md in Helios Control
+ * for the endpoints.
+ *
+ * Drop-in: this file has no required dependencies. Mock and GivTCP modes use
+ * only Node built-ins. Modbus mode dynamically imports `givenergy-modbus`, and
+ * only when you actually use it.
+ *
+ *   node energy-server.js --mock
+ *   node energy-server.js --modbus 192.168.1.50
+ *   node energy-server.js --givtcp http://192.168.1.50:8099
+ *
+ * Programmatic:
+ *
+ *   import { startEnergyServer } from './energy-server.js';
+ *   const energy = await startEnergyServer({ token, mode: 'modbus', inverterHost: '192.168.1.50' });
+ *   console.log(energy.url);
+ *   // later: await energy.close();
+ *
+ * Sign conventions, matching the Helios Control contract:
+ *   battery power  positive = discharging, negative = charging
+ *   grid power     positive = exporting,   negative = importing
+ */
+
+import http from 'node:http';
+import crypto from 'node:crypto';
+import { pathToFileURL } from 'node:url';
+
+export const VERSION = '1.0.0';
+export const DEFAULT_PORT = 8484;
+export const DEFAULT_REFRESH_SECONDS = 15;
+
+/** Nominal pack voltage per layout, used to turn Ah into kWh. */
+function nominalBatteryVoltage(model, layout) {
+  if (model === 'all_in_one') return 307;
+  if (layout === 'three_phase') return 76.8;
+  return 51.2;
+}
+
+const round = (value, places = 2) => {
+  const factor = 10 ** places;
+  return Math.round(value * factor) / factor;
+};
+
+const toKw = (watts) => round(watts / 1000, 2);
+
+const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+
+/** How Helios Control labels the grid: importing, exporting, or idle. */
+function gridFlow(watts) {
+  if (watts > 25) return 'exporting';
+  if (watts < -25) return 'importing';
+  return 'idle';
+}
+
+/** "4 minutes" - for messages a person reads. */
+function describeAge(seconds) {
+  if (seconds === null || seconds === undefined) return 'an unknown time';
+  if (seconds < 90) return `${Math.max(1, Math.round(seconds))} seconds`;
+  if (seconds < 5400) return `${Math.round(seconds / 60)} minutes`;
+  return `${round(seconds / 3600, 1)} hours`;
+}
+
+/** Pull a number out of a value that might be a numeric string. */
+function num(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
+}
+
+/**
+ * Breadth-first search for the first object key matching one of `aliases`.
+ *
+ * GivTCP's response nests differently between versions (`Power.Power.x` in one,
+ * `Power.x` in another, flat in older ones), so a name search is steadier than
+ * hard-coding one shape.
+ */
+function findKey(root, aliases) {
+  const wanted = new Set(aliases.map((alias) => alias.toLowerCase()));
+  const queue = [root];
+  const seen = new Set();
+
+  while (queue.length > 0) {
+    const node = queue.shift();
+    if (node === null || typeof node !== 'object' || seen.has(node)) continue;
+    seen.add(node);
+
+    const entries = Array.isArray(node) ? node.entries() : Object.entries(node);
+    for (const [key, value] of entries) {
+      if (typeof key === 'string' && wanted.has(key.toLowerCase())) return value;
+    }
+    for (const [, value] of entries) {
+      if (value !== null && typeof value === 'object') queue.push(value);
+    }
+  }
+
+  return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Reading -> contract
+// ---------------------------------------------------------------------------
+
+/**
+ * Turn a normalised reading into the payload Helios Control renders.
+ *
+ * A "reading" is: { source, serial, model, solarWatts, batteryWatts,
+ * gridWatts, loadWatts, batteryPercent, capacityKWh, today, at, evCharger }.
+ */
+function toContract(reading) {
+  const capacityKWh = reading.capacityKWh > 0 ? reading.capacityKWh : 0;
+  const batteryPercent = clamp(reading.batteryPercent, 0, 100);
+
+  return {
+    homeConsumption: { value: toKw(reading.loadWatts), unit: 'kW' },
+    solarGeneration: { value: toKw(reading.solarWatts), unit: 'kW' },
+    battery: {
+      value: Math.round(batteryPercent),
+      unit: '%',
+      percentage: round(batteryPercent, 1),
+      rawPowerWatts: Math.round(reading.batteryWatts),
+      energyKWh: round((capacityKWh * batteryPercent) / 100, 1),
+      capacityKWh: round(capacityKWh, 1),
+    },
+    grid: {
+      value: toKw(Math.abs(reading.gridWatts)),
+      unit: 'kW',
+      flow: gridFlow(reading.gridWatts),
+    },
+    ...(reading.evCharger ? { evCharger: reading.evCharger } : {}),
+    timestamp: reading.at.getTime(),
+    rawHomeConsumptionWatts: Math.round(reading.loadWatts),
+    rawSolarPowerWatts: Math.round(reading.solarWatts),
+    rawGridPowerWatts: Math.round(reading.gridWatts),
+    rawBatteryPowerWattsFromAPI: Math.round(reading.batteryWatts),
+    inferredRawBatteryPowerWatts: Math.round(reading.batteryWatts),
+    today: reading.today,
+  };
+}
+
+const emptyToday = () => ({
+  solar: 0,
+  gridImport: 0,
+  gridExport: 0,
+  batteryCharge: 0,
+  batteryDischarge: 0,
+  consumption: 0,
+  acCharge: 0,
+});
+
+// ---------------------------------------------------------------------------
+// Source: mock
+// ---------------------------------------------------------------------------
+
+/**
+ * A simulated house, so the whole chain runs without an inverter.
+ *
+ * Energy balance: load = solar + battery - grid (battery + = discharge,
+ * grid + = export). The battery absorbs or covers the difference between solar
+ * and load, and the grid takes the remainder, so the numbers always add up.
+ */
+function createMockSource(settings) {
+  const mock = settings.mock ?? {};
+  const fixed = mock.fixed === true;
+  const capacityKWh = num(mock.capacityKWh) ?? 10.2;
+  const startedAt = Date.now();
+
+  let batteryPercent = clamp(num(mock.batteryPercent) ?? 76, 0, 100);
+  let solarKWh = 4.21;
+  let importKWh = 0.83;
+  let exportKWh = 1.44;
+  let chargeKWh = 2.1;
+  let dischargeKWh = 1.7;
+  let acChargeKWh = 0;
+  let lastAt = startedAt;
+
+  function modelled(now) {
+    // Solar follows a rough daylight curve peaking around 13:00.
+    const hour = new Date(now).getHours() + new Date(now).getMinutes() / 60;
+    const daylight = Math.max(0, Math.sin(((hour - 6) / 14) * Math.PI));
+    const solarWatts = Math.round(daylight * 3600);
+
+    const loadWatts = Math.round(420 + 120 * Math.sin((now - startedAt) / 40000));
+
+    const surplus = solarWatts - loadWatts;
+    const batteryWatts = surplus >= 0 ? -Math.min(surplus, 2000) : Math.min(-surplus, 1500);
+    const gridWatts = solarWatts + batteryWatts - loadWatts;
+
+    return { solarWatts, loadWatts, batteryWatts, gridWatts };
+  }
+
+  return {
+    source: 'mock',
+    async read() {
+      const now = Date.now();
+
+      let solarWatts;
+      let loadWatts;
+      let batteryWatts;
+      let gridWatts;
+
+      if (fixed) {
+        solarWatts = num(mock.solarPower) ?? 1850;
+        loadWatts = num(mock.loadPower) ?? 420;
+        batteryWatts = num(mock.batteryPower) ?? -640;
+        gridWatts = num(mock.gridPower) ?? solarWatts + batteryWatts - loadWatts;
+        batteryPercent = clamp(num(mock.batteryPercent) ?? batteryPercent, 0, 100);
+      } else {
+        ({ solarWatts, loadWatts, batteryWatts, gridWatts } = modelled(now));
+
+        // Integrate the battery so the state of charge actually moves.
+        const hours = Math.max(0, (now - lastAt) / 3_600_000);
+        lastAt = now;
+        batteryPercent = clamp(batteryPercent + (batteryWatts * hours) / 10 / capacityKWh, 0, 100);
+
+        if (batteryWatts > 0) dischargeKWh += (batteryWatts * hours) / 1000;
+        if (batteryWatts < 0) chargeKWh += (-batteryWatts * hours) / 1000;
+        solarKWh += (solarWatts * hours) / 1000;
+        if (gridWatts < 0) importKWh += (-gridWatts * hours) / 1000;
+        if (gridWatts > 0) exportKWh += (gridWatts * hours) / 1000;
+      }
+
+      return {
+        source: 'mock',
+        serial: mock.serial ?? 'MOCK000000',
+        model: mock.model ?? 'mock_hybrid',
+        solarWatts,
+        batteryWatts,
+        gridWatts,
+        loadWatts,
+        batteryPercent,
+        capacityKWh,
+        today: fixed
+          ? emptyToday()
+          : {
+              solar: round(solarKWh, 1),
+              gridImport: round(importKWh, 1),
+              gridExport: round(exportKWh, 1),
+              batteryCharge: round(chargeKWh, 1),
+              batteryDischarge: round(dischargeKWh, 1),
+              consumption: round(Math.max(0, solarKWh + importKWh - exportKWh - acChargeKWh), 1),
+              acCharge: round(acChargeKWh, 1),
+            },
+        at: new Date(now),
+        evCharger: {
+          value: 'N/A',
+          unit: 'kW',
+          status: 'Disconnected',
+          rawStatus: 'available',
+          sessionKWhDelivered: 0,
+        },
+      };
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Source: GivTCP REST (port 8099)
+// ---------------------------------------------------------------------------
+
+function createGivTcpSource(settings) {
+  const base = String(settings.givtcpUrl ?? '').replace(/\/+$/, '');
+
+  async function fetchReadData() {
+    const attempt = async (method) => {
+      const response = await fetch(`${base}/readData`, {
+        method,
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!response.ok) {
+        const error = new Error(`GivTCP returned ${response.status} for /readData`);
+        error.status = response.status;
+        throw error;
+      }
+      return response.json();
+    };
+
+    try {
+      return await attempt('GET');
+    } catch (error) {
+      // Some GivTCP versions only accept POST here.
+      if (error.status === 405) return attempt('POST');
+      throw error;
+    }
+  }
+
+  return {
+    source: 'givtcp',
+    async read() {
+      const body = await fetchReadData();
+      const result = body?.result ?? body;
+
+      const solarWatts = num(findKey(result, ['solar_power', 'pv_power', 'solarPower'])) ?? 0;
+      const gridWatts = num(findKey(result, ['grid_power', 'gridPower'])) ?? 0;
+      const loadWatts =
+        num(findKey(result, ['load_power', 'home_power', 'consumption_power'])) ?? 0;
+      let batteryWatts = num(findKey(result, ['battery_power', 'batteryPower'])) ?? 0;
+      const batteryPercent = num(findKey(result, ['battery_percent', 'battery_soc', 'soc'])) ?? 0;
+
+      // GivTCP reports battery power positive while discharging, matching the
+      // register it reads. Flip it if your version/build does the opposite.
+      if (settings.batterySign === 'positive-charge') batteryWatts = -batteryWatts;
+
+      const todayBlock = findKey(result, ['today']);
+      const today = emptyToday();
+      if (todayBlock && typeof todayBlock === 'object') {
+        today.solar = round(num(todayBlock.solar) ?? 0, 1);
+        today.gridImport = round(num(todayBlock.import) ?? 0, 1);
+        today.gridExport = round(num(todayBlock.export) ?? 0, 1);
+        today.batteryCharge = round(num(todayBlock.charge) ?? 0, 1);
+        today.batteryDischarge = round(num(todayBlock.discharge) ?? 0, 1);
+        today.consumption = round(num(todayBlock.consumption) ?? 0, 1);
+        today.acCharge = round(num(todayBlock.AC_Charge) ?? num(todayBlock.ac_charge) ?? 0, 1);
+      }
+
+      const capacityAh = num(findKey(result, ['battery_capacity_ah', 'batteryCapacityAh']));
+
+      return {
+        source: 'givtcp',
+        serial: findKey(result, ['serial_number', 'invertor_serial', 'serial']) ?? undefined,
+        model: findKey(result, ['device_type', 'model']) ?? undefined,
+        solarWatts,
+        batteryWatts,
+        gridWatts,
+        loadWatts,
+        batteryPercent,
+        capacityKWh: capacityAh ? (capacityAh * 51.2) / 1000 : 0,
+        today,
+        at: new Date(),
+        evCharger: undefined,
+      };
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Source: Modbus 8899 via givenergy-modbus
+// ---------------------------------------------------------------------------
+
+function fromModbusSnapshot(snapshot, sampledAt) {
+  const layout = snapshot.layout;
+  const solar = snapshot.solar ?? {};
+  const battery = snapshot.battery ?? {};
+  const grid = snapshot.grid ?? {};
+  const load = snapshot.load ?? {};
+  const inverter = snapshot.inverter ?? {};
+
+  const capacityAh = num(snapshot.identity?.batteryCapacityAh) ?? 0;
+  const capacityKWh = capacityAh * (nominalBatteryVoltage(snapshot.model, layout) / 1000);
+
+  const gridImport = num(grid.energy?.importTodayKwh) ?? 0;
+  const gridExport = num(grid.energy?.exportTodayKwh) ?? 0;
+  const solarToday = num(solar.energyTodayKwh) ?? 0;
+  const acCharge = num(inverter.energy?.acChargeTodayKwh) ?? 0;
+
+  // The library leaves this out on AC-coupled models, where the register does
+  // not exist; fall back to the same formula the GivEnergy app uses.
+  const consumption =
+    num(load.energyTodayKwh) ?? Math.max(0, solarToday + gridImport - gridExport - acCharge);
+
+  return {
+    source: 'modbus',
+    serial: snapshot.identity?.serialNumber,
+    model: snapshot.model,
+    solarWatts: num(solar.power) ?? 0,
+    // The library already uses the contract's signs: + discharge, - charge.
+    batteryWatts: num(battery.power) ?? 0,
+    // + export, - import.
+    gridWatts: num(grid.power) ?? 0,
+    loadWatts: num(load.power) ?? 0,
+    batteryPercent: num(battery.stateOfCharge) ?? 0,
+    capacityKWh,
+    today: {
+      solar: round(solarToday, 1),
+      gridImport: round(gridImport, 1),
+      gridExport: round(gridExport, 1),
+      batteryCharge: round(num(battery.energy?.chargeTodayKwh) ?? 0, 1),
+      batteryDischarge: round(num(battery.energy?.dischargeTodayKwh) ?? 0, 1),
+      consumption: round(consumption, 1),
+      acCharge: round(acCharge, 1),
+    },
+    at: sampledAt,
+    evCharger: undefined,
+  };
+}
+
+function createModbusSource(settings) {
+  let inverter = null;
+  let connecting = null;
+  let lastError = null;
+  // The library keeps its last snapshot when the socket drops, so getData()
+  // alone cannot tell a live reading from a cached one. Track the connection
+  // and when the inverter last actually produced data.
+  let connected = false;
+  let lastDataAt = 0;
+
+  async function connect() {
+    let library;
+    try {
+      library = await import('givenergy-modbus');
+    } catch {
+      throw new Error(
+        'Modbus mode needs the givenergy-modbus package. Run: npm install givenergy-modbus'
+      );
+    }
+
+    const instance = await library.GivEnergyInverter.connect({
+      host: settings.inverterHost,
+      port: settings.inverterPort,
+      autoReconnect: true,
+      pollIntervalMs: Math.max(5, settings.refreshSeconds) * 1000,
+    });
+
+    connected = true;
+    lastDataAt = Date.now();
+
+    instance.on('data', () => {
+      connected = true;
+      lastDataAt = Date.now();
+      lastError = null;
+    });
+    instance.on('lost', (error) => {
+      connected = false;
+      lastError = error instanceof Error ? error : new Error(String(error));
+      settings.log?.warn?.(`[energy] inverter connection lost: ${lastError.message}`);
+    });
+    instance.on('reconnected', () => {
+      connected = true;
+      lastDataAt = Date.now();
+      lastError = null;
+    });
+
+    return instance;
+  }
+
+  return {
+    source: 'modbus',
+    async read() {
+      if (!inverter) {
+        if (!connecting) {
+          connecting = connect().then(
+            (instance) => {
+              inverter = instance;
+              connecting = null;
+              return instance;
+            },
+            (error) => {
+              connecting = null;
+              throw error;
+            }
+          );
+        }
+        await connecting;
+      }
+
+      if (!connected) {
+        throw new Error(
+          lastError
+            ? `Inverter connection lost: ${lastError.message}`
+            : 'Not connected to the inverter yet.'
+        );
+      }
+
+      const snapshot = inverter.getData();
+      if (!snapshot) throw new Error('The inverter has not completed a poll yet.');
+
+      // Stamp the reading with when the inverter produced it, not when we asked,
+      // so a cached snapshot ages instead of looking fresh on every read.
+      return fromModbusSnapshot(snapshot, new Date(lastDataAt));
+    },
+    async close() {
+      const instance = inverter;
+      inverter = null;
+      connected = false;
+      if (instance) await instance.stop?.();
+    },
+  };
+}
+
+function createSource(settings) {
+  if (settings.mode === 'modbus') {
+    if (!settings.inverterHost) throw new Error('modbus mode needs inverterHost (the dongle IP).');
+    return createModbusSource(settings);
+  }
+  if (settings.mode === 'givtcp') {
+    if (!settings.givtcpUrl) throw new Error('givtcp mode needs givtcpUrl (e.g. http://ip:8099).');
+    return createGivTcpSource(settings);
+  }
+  return createMockSource(settings);
+}
+
+// ---------------------------------------------------------------------------
+// HTTP server
+// ---------------------------------------------------------------------------
+
+function resolveConfig(config) {
+  const mode =
+    config.mode ?? (config.inverterHost ? 'modbus' : config.givtcpUrl ? 'givtcp' : 'mock');
+  const refreshSeconds = clamp(config.refreshSeconds ?? DEFAULT_REFRESH_SECONDS, 2, 3600);
+
+  return {
+    port: config.port ?? DEFAULT_PORT,
+    host: config.host ?? '0.0.0.0',
+    token: config.token ?? '',
+    mode,
+    inverterHost: config.inverterHost,
+    inverterPort: config.inverterPort ?? 8899,
+    givtcpUrl: config.givtcpUrl,
+    batterySign: config.batterySign ?? 'positive-discharge',
+    allowedOrigins: config.allowedOrigins ?? ['*'],
+    refreshSeconds,
+    // How old a reading may be before it stops counting as live: three refresh
+    // intervals, never under a minute, so a single missed poll is not an outage.
+    staleAfterSeconds: clamp(
+      config.staleAfterSeconds ?? Math.max(60, refreshSeconds * 3),
+      1,
+      86_400
+    ),
+    mock: config.mock ?? {},
+    log: config.log ?? console,
+  };
+}
+
+function bearerMatches(header, token) {
+  if (!header || !token) return false;
+  const match = /^Bearer\s+(.+)$/i.exec(String(header).trim());
+  if (!match) return false;
+
+  const given = Buffer.from(match[1]);
+  const expected = Buffer.from(token);
+  return given.length === expected.length && crypto.timingSafeEqual(given, expected);
+}
+
+function applyCors(req, res, allowedOrigins) {
+  const origin = req.headers.origin;
+
+  if (allowedOrigins.includes('*')) {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+  } else if (origin && allowedOrigins.includes(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+  }
+
+  res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+  res.setHeader('Access-Control-Max-Age', '600');
+}
+
+function sendJson(res, status, body) {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(payload),
+    'Cache-Control': 'no-store',
+  });
+  res.end(payload);
+}
+
+/**
+ * Build the server and its state without listening, so tests can drive it.
+ */
+export function createEnergyServer(config = {}) {
+  const settings = resolveConfig(config);
+  const token = settings.token || crypto.randomBytes(24).toString('base64url');
+  const source = createSource(settings);
+
+  const state = {
+    snapshot: null,
+    lastOkAt: null,
+    lastError: null,
+    startedAt: Date.now(),
+    reading: null,
+  };
+
+  let refreshing = null;
+
+  async function refreshNow() {
+    if (refreshing) return refreshing;
+
+    refreshing = (async () => {
+      try {
+        const reading = await source.read();
+        state.reading = reading;
+        state.snapshot = toContract(reading);
+        state.lastOkAt = Date.now();
+        state.lastError = null;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (message !== state.lastError) {
+          settings.log?.warn?.(`[energy] read failed: ${message}`);
+        }
+        state.lastError = message;
+      } finally {
+        refreshing = null;
+      }
+
+      return state.snapshot;
+    })();
+
+    return refreshing;
+  }
+
+  /**
+   * How old the reading is, from the time the inverter produced it.
+   *
+   * Deliberately not "when did we last ask": a source that keeps answering with
+   * a cached snapshot must still go stale.
+   */
+  function freshness() {
+    if (!state.snapshot) return { ageSeconds: null, stale: true };
+    const ageSeconds = Math.max(0, (Date.now() - state.snapshot.timestamp) / 1000);
+    return {
+      ageSeconds: Math.round(ageSeconds),
+      stale: ageSeconds > settings.staleAfterSeconds,
+    };
+  }
+
+  function health() {
+    const { ageSeconds, stale } = freshness();
+
+    return {
+      status:
+        state.snapshot === null
+          ? state.lastError
+            ? 'error'
+            : 'starting'
+          : stale
+            ? 'degraded'
+            : 'ok',
+      source: source.source,
+      inverter: {
+        serial: state.reading?.serial ?? undefined,
+        model: state.reading?.model ?? undefined,
+      },
+      version: VERSION,
+      uptimeSeconds: Math.round((Date.now() - state.startedAt) / 1000),
+      lastReadingAt: state.snapshot?.timestamp ?? null,
+      ageSeconds,
+      stale,
+      staleAfterSeconds: settings.staleAfterSeconds,
+      lastError: state.lastError,
+      mock: source.source === 'mock' || undefined,
+    };
+  }
+
+  const server = http.createServer((req, res) => {
+    applyCors(req, res, settings.allowedOrigins);
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, { 'Cache-Control': 'no-store' });
+      res.end();
+      return;
+    }
+
+    const url = new URL(req.url ?? '/', 'http://localhost');
+    const pathname = url.pathname.replace(/\/+$/, '') || '/';
+
+    if (pathname === '/') {
+      sendJson(res, 200, {
+        service: 'helios-command-centre',
+        version: VERSION,
+        source: source.source,
+        endpoints: ['/api/health', '/api/snapshot'],
+      });
+      return;
+    }
+
+    if (!pathname.startsWith('/api/')) {
+      sendJson(res, 404, { error: 'Not found.' });
+      return;
+    }
+
+    if (!bearerMatches(req.headers.authorization, token)) {
+      sendJson(res, 401, { error: 'Unauthorised. Send Authorization: Bearer <token>.' });
+      return;
+    }
+
+    if (req.method !== 'GET') {
+      sendJson(res, 405, { error: `Method ${req.method} not allowed.` });
+      return;
+    }
+
+    if (pathname === '/api/health') {
+      sendJson(res, 200, health());
+      return;
+    }
+
+    if (pathname === '/api/snapshot') {
+      if (!state.snapshot) {
+        sendJson(res, 503, {
+          error: 'No reading yet. The inverter has not answered since the service started.',
+          detail: state.lastError ?? undefined,
+        });
+        return;
+      }
+
+      const { ageSeconds, stale } = freshness();
+
+      if (stale) {
+        // Never pass a cached reading off as live. It is still included, so a
+        // caller can show "last known" if it wants to, but not as current data.
+        sendJson(res, 503, {
+          error: `No live reading from the inverter; the last one is ${describeAge(ageSeconds)} old.`,
+          detail: state.lastError ?? undefined,
+          stale: true,
+          ageSeconds,
+          lastReading: state.snapshot,
+        });
+        return;
+      }
+
+      sendJson(res, 200, { ...state.snapshot, ageSeconds });
+      return;
+    }
+
+    sendJson(res, 404, { error: 'Not found.' });
+  });
+
+  return { server, settings, source, state, token, refreshNow, health };
+}
+
+/**
+ * Start serving. Resolves once the port is listening, before the first reading
+ * arrives, so a slow inverter never blocks startup.
+ */
+export async function startEnergyServer(config = {}) {
+  const built = createEnergyServer(config);
+  const { server, settings, source, refreshNow } = built;
+
+  await new Promise((resolve, reject) => {
+    const onError = (error) => reject(error);
+    server.once('error', onError);
+    server.listen(settings.port, settings.host, () => {
+      server.off('error', onError);
+      resolve();
+    });
+  });
+
+  // First read immediately, then keep a warm cache for every client.
+  void refreshNow();
+  const timer = setInterval(() => void refreshNow(), settings.refreshSeconds * 1000);
+  timer.unref?.();
+
+  const address = server.address();
+  const port = typeof address === 'object' && address ? address.port : settings.port;
+  const displayHost =
+    settings.host === '0.0.0.0' || settings.host === '::' ? 'localhost' : settings.host;
+
+  return {
+    ...built,
+    port,
+    url: `http://${displayHost}:${port}`,
+    async close() {
+      clearInterval(timer);
+      await source.close?.();
+      await new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// CLI
+// ---------------------------------------------------------------------------
+
+function parseArgs(argv) {
+  const config = {};
+
+  for (let index = 0; index < argv.length; index++) {
+    const arg = argv[index];
+    const next = () => argv[++index];
+
+    if (arg === '--mock') config.mode = 'mock';
+    else if (arg === '--modbus') {
+      config.mode = 'modbus';
+      config.inverterHost = next();
+    } else if (arg === '--givtcp') {
+      config.mode = 'givtcp';
+      config.givtcpUrl = next();
+    } else if (arg === '--port') config.port = Number(next());
+    else if (arg === '--host') config.host = next();
+    else if (arg === '--token') config.token = next();
+    else if (arg === '--refresh') config.refreshSeconds = Number(next());
+    else if (arg === '--help' || arg === '-h') config.help = true;
+    else if (arg.startsWith('--')) {
+      console.error(`Unknown option: ${arg}`);
+      process.exit(1);
+    }
+  }
+
+  return config;
+}
+
+function printHelp() {
+  console.log(`Helios Command Centre energy service ${VERSION}
+
+  node energy-server.js --mock                     simulated data, no inverter
+  node energy-server.js --modbus 192.168.1.50     read the dongle on port 8899
+  node energy-server.js --givtcp http://ip:8099   read a GivTCP instance
+
+Options:
+  --port <n>       listen port (default ${DEFAULT_PORT})
+  --host <addr>    listen address (default 0.0.0.0, so other devices can reach it)
+  --token <text>   access token (default: generated and printed once)
+  --refresh <s>    seconds between inverter reads (default ${DEFAULT_REFRESH_SECONDS})
+`);
+}
+
+async function main() {
+  const config = parseArgs(process.argv.slice(2));
+  if (config.help) {
+    printHelp();
+    return;
+  }
+
+  const energy = await startEnergyServer(config);
+
+  console.log(`Helios Command Centre energy service ${VERSION}`);
+  console.log(`  mode:   ${energy.settings.mode}${energy.settings.mode === 'mock' ? '  (SIMULATED DATA)' : ''}`);
+  console.log(`  url:    ${energy.url}`);
+  console.log(`  token:  ${energy.token}`);
+  console.log('');
+  console.log('In Helios Control: Settings -> Data Source -> Command Centre');
+  console.log(`  address: ${energy.url}`);
+  console.log(`  token:   ${energy.token}`);
+  console.log('');
+  console.log('Press Ctrl+C to stop.');
+
+  const shutdown = async () => {
+    await energy.close();
+    process.exit(0);
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}
+
+const isMain =
+  process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+
+if (isMain) {
+  main().catch((error) => {
+    console.error('Failed to start:', error.message);
+    process.exit(1);
+  });
+}

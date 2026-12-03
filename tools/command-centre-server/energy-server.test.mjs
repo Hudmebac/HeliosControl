@@ -1,0 +1,330 @@
+/**
+ * Self-test for energy-server.js.
+ *
+ * Starts the real service in mock mode and drives it with Helios Control's real
+ * client (src/lib/command-centre.ts), so a pass means the two halves agree.
+ *
+ * Run: node --test tools/command-centre-server/energy-server.test.mjs
+ */
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import ts from 'typescript';
+
+import { startEnergyServer } from './energy-server.js';
+
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+
+/** Load Helios Control's client without a build step. */
+async function loadClient() {
+  const sourcePath = path.join(HERE, '..', '..', 'src', 'lib', 'command-centre.ts');
+  const source = await fs.readFile(sourcePath, 'utf8');
+  const { outputText } = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+    fileName: 'command-centre.ts',
+  });
+  const outFile = path.join(await fs.mkdtemp(path.join(os.tmpdir(), 'ccs-')), 'client.mjs');
+  await fs.writeFile(outFile, outputText);
+  return import(pathToFileURL(outFile).href);
+}
+
+const TOKEN = 'self-test-token';
+
+/**
+ * Fixed numbers make the mapping assertions exact. They are also physically
+ * consistent, so the balance test covers the derivation: grid is omitted and
+ * must come out as solar + battery - load.
+ */
+const FIXED_MOCK = {
+  fixed: true,
+  batteryPercent: 76,
+  solarPower: 1850,
+  loadPower: 2500,
+  batteryPower: -640,
+  capacityKWh: 10.2,
+};
+
+async function withServer(run) {
+  const energy = await startEnergyServer({
+    port: 0,
+    host: '127.0.0.1',
+    token: TOKEN,
+    mode: 'mock',
+    mock: FIXED_MOCK,
+    refreshSeconds: 2,
+    log: { warn() {}, log() {} },
+  });
+
+  // Wait for the first reading to land.
+  for (let attempt = 0; attempt < 50 && !energy.state.snapshot; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+
+  try {
+    await run(energy);
+  } finally {
+    await energy.close();
+  }
+}
+
+test('health answers and reports the source', async () => {
+  const client = await loadClient();
+
+  await withServer(async ({ url }) => {
+    const health = await client.getCommandCentreHealth({ baseUrl: url, token: TOKEN });
+    assert.equal(health.status, 'ok');
+    assert.equal(health.source, 'mock');
+    assert.equal(health.version, '1.0.0');
+  });
+});
+
+test('the snapshot passes the client and maps to the contract exactly', async () => {
+  const client = await loadClient();
+
+  await withServer(async ({ url }) => {
+    const data = await client.getCommandCentreSnapshot({ baseUrl: url, token: TOKEN });
+
+    assert.equal(data.battery.percentage, 76);
+    assert.equal(data.battery.rawPowerWatts, -640);
+    assert.equal(data.battery.capacityKWh, 10.2);
+    assert.equal(data.battery.energyKWh, 7.8);
+
+    assert.equal(data.solarGeneration.value, 1.85);
+    assert.equal(data.homeConsumption.value, 2.5);
+
+    // 1850 W solar, 640 W charging, 2500 W load => 1290 W imported.
+    // Negative means importing, and the display value is positive kW.
+    assert.equal(data.rawGridPowerWatts, -1290);
+    assert.equal(data.grid.value, 1.29);
+    assert.equal(data.grid.flow, 'importing');
+
+    assert.equal(data.evCharger.status, 'Disconnected');
+    assert.equal(typeof data.timestamp, 'number');
+  });
+});
+
+test('the simulated house balances: load = solar + battery - grid', async () => {
+  await withServer(async ({ url }) => {
+    const response = await fetch(`${url}/api/snapshot`, {
+      headers: { Authorization: `Bearer ${TOKEN}` },
+    });
+    const data = await response.json();
+
+    const residual =
+      data.rawHomeConsumptionWatts -
+      (data.rawSolarPowerWatts + data.rawBatteryPowerWattsFromAPI - data.rawGridPowerWatts);
+    assert.ok(Math.abs(residual) <= 1, `energy balance off by ${residual} W`);
+  });
+});
+
+test('a wrong token is rejected with 401', async () => {
+  const client = await loadClient();
+
+  await withServer(async ({ url }) => {
+    await assert.rejects(
+      () => client.getCommandCentreSnapshot({ baseUrl: url, token: 'not-the-token' }),
+      /rejected the access token/i
+    );
+  });
+});
+
+test('a missing token is rejected too', async () => {
+  await withServer(async ({ url }) => {
+    const response = await fetch(`${url}/api/snapshot`);
+    assert.equal(response.status, 401);
+    assert.match(response.headers.get('content-type'), /application\/json/);
+  });
+});
+
+test('an unreachable service is reported clearly', async () => {
+  const client = await loadClient();
+  const energy = await startEnergyServer({
+    port: 0,
+    host: '127.0.0.1',
+    token: TOKEN,
+    mode: 'mock',
+    mock: FIXED_MOCK,
+    log: { warn() {}, log() {} },
+  });
+  const { url } = energy;
+  await energy.close();
+
+  await assert.rejects(
+    () => client.getCommandCentreSnapshot({ baseUrl: url, token: TOKEN }),
+    /Could not reach Command Centre/i
+  );
+});
+
+test('CORS preflight is answered for the browser', async () => {
+  await withServer(async ({ url }) => {
+    const response = await fetch(`${url}/api/snapshot`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'http://localhost:3000',
+        'Access-Control-Request-Method': 'GET',
+        'Access-Control-Request-Headers': 'authorization',
+      },
+    });
+
+    assert.equal(response.status, 204);
+    assert.equal(response.headers.get('access-control-allow-origin'), '*');
+    assert.match(response.headers.get('access-control-allow-headers'), /authorization/i);
+  });
+});
+
+test('readings are never cached by the browser', async () => {
+  await withServer(async ({ url }) => {
+    const response = await fetch(`${url}/api/health`, {
+      headers: { Authorization: `Bearer ${TOKEN}` },
+    });
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+  });
+});
+
+test('unknown paths and methods are rejected', async () => {
+  await withServer(async ({ url }) => {
+    const auth = { Authorization: `Bearer ${TOKEN}` };
+
+    assert.equal((await fetch(`${url}/api/nope`, { headers: auth })).status, 404);
+    assert.equal((await fetch(`${url}/api/snapshot`, { method: 'POST', headers: auth })).status, 405);
+
+    const root = await fetch(url);
+    assert.equal(root.status, 200);
+    assert.equal((await root.json()).service, 'helios-command-centre');
+  });
+});
+
+test('a disallowed origin gets no CORS grant', async () => {
+  const energy = await startEnergyServer({
+    port: 0,
+    host: '127.0.0.1',
+    token: TOKEN,
+    mode: 'mock',
+    mock: FIXED_MOCK,
+    allowedOrigins: ['https://helios.example.com'],
+    log: { warn() {}, log() {} },
+  });
+
+  try {
+    const allowed = await fetch(`${energy.url}/api/health`, {
+      headers: { Authorization: `Bearer ${TOKEN}`, Origin: 'https://helios.example.com' },
+    });
+    assert.equal(allowed.headers.get('access-control-allow-origin'), 'https://helios.example.com');
+
+    const denied = await fetch(`${energy.url}/api/health`, {
+      headers: { Authorization: `Bearer ${TOKEN}`, Origin: 'https://evil.example.com' },
+    });
+    assert.equal(denied.headers.get('access-control-allow-origin'), null);
+  } finally {
+    await energy.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Staleness: a dropped inverter connection must not read as live
+// ---------------------------------------------------------------------------
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** A stand-in for GivTCP, so the read path can succeed and then fail. */
+function startFakeGivTcp() {
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        Success: true,
+        result: {
+          Power: {
+            Power: {
+              solar_power: 1850,
+              grid_power: -110,
+              load_power: 420,
+              battery_power: -640,
+              battery_percent: 76,
+            },
+          },
+          Today: {
+            solar: 4.2,
+            import: 0.8,
+            export: 1.4,
+            charge: 2.1,
+            discharge: 1.7,
+            consumption: 5.0,
+            AC_Charge: 0,
+          },
+        },
+      })
+    );
+  });
+
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () =>
+      resolve({ server, port: server.address().port })
+    );
+  });
+}
+
+test('a lost inverter connection is reported as stale, not served as live', async () => {
+  const fake = await startFakeGivTcp();
+  const energy = await startEnergyServer({
+    port: 0,
+    host: '127.0.0.1',
+    token: TOKEN,
+    mode: 'givtcp',
+    givtcpUrl: `http://127.0.0.1:${fake.port}`,
+    refreshSeconds: 2,
+    staleAfterSeconds: 3,
+    log: { warn() {}, log() {} },
+  });
+
+  const get = (path) =>
+    fetch(`${energy.url}${path}`, { headers: { Authorization: `Bearer ${TOKEN}` } });
+
+  try {
+    for (let attempt = 0; attempt < 100 && !energy.state.snapshot; attempt++) await sleep(20);
+    assert.ok(energy.state.snapshot, 'the first reading never arrived');
+
+    // While the inverter answers, the reading is live.
+    const freshResponse = await get('/api/snapshot');
+    assert.equal(freshResponse.status, 200);
+    const fresh = await freshResponse.json();
+    assert.equal(fresh.battery.percentage, 76);
+    assert.equal(fresh.grid.flow, 'importing');
+    assert.ok(fresh.ageSeconds < 3);
+
+    const healthy = await (await get('/api/health')).json();
+    assert.equal(healthy.status, 'ok');
+    assert.equal(healthy.stale, false);
+
+    // The inverter goes away: the next reads fail, but the old snapshot remains.
+    await new Promise((resolve) => fake.server.close(resolve));
+    await sleep(4200);
+
+    const health = await (await get('/api/health')).json();
+    assert.equal(health.status, 'degraded');
+    assert.equal(health.stale, true);
+    assert.ok(health.ageSeconds >= 3, `ageSeconds was ${health.ageSeconds}`);
+    assert.match(health.lastError, /fetch failed|ECONNREFUSED/i);
+
+    // The reading is no longer served as live, and it is still labelled as old.
+    const staleResponse = await get('/api/snapshot');
+    assert.equal(staleResponse.status, 503);
+    const stale = await staleResponse.json();
+    assert.equal(stale.stale, true);
+    assert.match(stale.error, /No live reading/i);
+    assert.equal(stale.lastReading.battery.percentage, 76);
+    assert.ok(Date.now() - stale.lastReading.timestamp > 3000);
+
+    // Serving it twice does not re-stamp it as fresh.
+    const again = await (await get('/api/snapshot')).json();
+    assert.equal(again.lastReading.timestamp, stale.lastReading.timestamp);
+  } finally {
+    await energy.close();
+  }
+});
