@@ -349,3 +349,33 @@ test('the built-in view is served without a token and carries no data', async ()
     assert.equal(snapshot.status, 401);
   });
 });
+
+test('a simulated reading is marked so no client can present it as live', async () => {
+  const service = await startEnergyServer({
+    port: 0,
+    host: '127.0.0.1',
+    token: 'mock-token',
+    mode: 'mock',
+    refreshSeconds: 2,
+  });
+  try {
+    let snapshot = null;
+    for (let attempt = 0; attempt < 60 && !snapshot; attempt++) {
+      const response = await fetch(`${service.url}/api/snapshot`, {
+        headers: { authorization: 'Bearer mock-token' },
+      });
+      if (response.ok) snapshot = await response.json();
+      else await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.ok(snapshot, 'the mock source should produce a reading');
+    assert.equal(snapshot.mock, true, 'a simulated reading must be marked in the payload');
+    assert.equal(service.mock, true, 'the service must report that it is simulated');
+
+    const health = await (
+      await fetch(`${service.url}/api/health`, { headers: { authorization: 'Bearer mock-token' } })
+    ).json();
+    assert.equal(health.mock, true);
+  } finally {
+    await service.close();
+  }
+});

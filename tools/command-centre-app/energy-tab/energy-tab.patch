@@ -1,21 +1,24 @@
-From 60045d2eec9ada190e4bf9f0218dc5b3072e0063 Mon Sep 17 00:00:00 2001
+From a13b0f416a3448bb1ce274925990ba420dc4839c Mon Sep 17 00:00:00 2001
 From: heliosheggie <heliosheggie@gmail.com>
 Date: Thu, 3 Dec 2026 20:49:48 +0000
-Subject: [PATCH] feat(energy): add the Energy side tab and start the local
- energy service
+Subject: [PATCH] feat(energy): add the Energy side tab and the local energy
+ service
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
 
 The service reads the inverter on the home network and serves it over HTTP, so
 the dashboard can show live data without spending GivEnergy cloud calls. The
-renderer gets a sidebar entry whose view embeds the service's own status page in
-a webview, the same way web-managed devices are already shown.
+renderer gets a sidebar entry that embeds the service's own status page in a
+webview, the same way web-managed devices are already shown.
 
-Startup never blocks the console: a missing inverter, a busy port or an absent
-adapter is logged and the app still opens. It runs in mock mode until
-settings.energy names an inverterHost or givtcpUrl. The bearer token is kept
-under the data directory so the tab and Helios Control only need it once.
+Two things are deliberately tight, because the numbers are the point. Simulation
+is opt-in: with no inverter configured the service does not start, and when it
+does run in mock mode every reading carries mock: true so the page and Helios
+Control both have to say "simulated" rather than showing invented numbers as
+live. The bearer token lives in the OS secret store with the app's other
+credentials, never in a text file, and reaches the tab over IPC so there is
+nothing to paste.
 
 energy-server is .mjs because the main process is CommonJS and a typeless .js
 file with ES module syntax warns on every boot.
@@ -23,23 +26,26 @@ file with ES module syntax warns on every boot.
 Generated with Codebuff 🤖
 Co-Authored-By: Codebuff <noreply@codebuff.com>
 ---
- src/main/energy-server.mjs      | 885 ++++++++++++++++++++++++++++++++
- src/main/energy-view.html       | 367 +++++++++++++
- src/main/main.js                |  79 +++
+ src/main/energy-server.mjs      | 895 ++++++++++++++++++++++++++++++++
+ src/main/energy-view.html       | 378 ++++++++++++++
+ src/main/ipc.js                 |   8 +
+ src/main/main.js                |  84 +++
+ src/main/preload.js             |   3 +
  src/renderer/index.html         |   1 +
+ src/renderer/js/api.js          |   3 +
  src/renderer/js/app.js          |   3 +
- src/renderer/js/views/energy.js | 104 ++++
- 6 files changed, 1439 insertions(+)
+ src/renderer/js/views/energy.js |  78 +++
+ 9 files changed, 1453 insertions(+)
  create mode 100644 src/main/energy-server.mjs
  create mode 100644 src/main/energy-view.html
  create mode 100644 src/renderer/js/views/energy.js
 
 diff --git a/src/main/energy-server.mjs b/src/main/energy-server.mjs
 new file mode 100644
-index 0000000..6870045
+index 0000000..0d9c264
 --- /dev/null
 +++ b/src/main/energy-server.mjs
-@@ -0,0 +1,885 @@
+@@ -0,0 +1,895 @@
 +#!/usr/bin/env node
 +import * as nodeFs from 'node:fs/promises';
 +/**
@@ -608,6 +614,14 @@ index 0000000..6870045
 +  return cachedView;
 +}
 +
++/**
++ * A simulated reading must never pass for a real one, so the marker travels
++ * with the payload instead of living only in /api/health.
++ */
++function markedReading(reading, source) {
++  return source.source === 'mock' ? { ...reading, mock: true } : reading;
++}
++
 +function sendJson(res, status, body) {
 +  const payload = JSON.stringify(body);
 +  res.writeHead(status, {
@@ -788,11 +802,12 @@ index 0000000..6870045
 +          stale: true,
 +          ageSeconds,
 +          lastReading: state.snapshot,
++          mock: source.source === 'mock' || undefined,
 +        });
 +        return;
 +      }
 +
-+      sendJson(res, 200, { ...state.snapshot, ageSeconds });
++      sendJson(res, 200, markedReading({ ...state.snapshot, ageSeconds }, source));
 +      return;
 +    }
 +
@@ -831,6 +846,7 @@ index 0000000..6870045
 +
 +  return {
 +    ...built,
++    mock: source.source === 'mock',
 +    port,
 +    url: `http://${displayHost}:${port}`,
 +    async close() {
@@ -927,10 +943,10 @@ index 0000000..6870045
 +}
 diff --git a/src/main/energy-view.html b/src/main/energy-view.html
 new file mode 100644
-index 0000000..4e5d6f7
+index 0000000..b918001
 --- /dev/null
 +++ b/src/main/energy-view.html
-@@ -0,0 +1,367 @@
+@@ -0,0 +1,378 @@
 +<!doctype html>
 +<html lang="en">
 +<head>
@@ -1093,17 +1109,20 @@ index 0000000..4e5d6f7
 +
 +  function el(id) { return document.getElementById(id); }
 +
-+  // A tab can hand the token over in the URL; keep it, then forget the URL copy.
++  // A tab can hand the token over in the URL. Keep it for this page load only and
++  // drop it from the address bar: it belongs in the app's OS secret store, so it
++  // must not be copied into this profile's plaintext storage. A token the user
++  // types in themselves is still remembered, for a normal browser.
 +  var params = new URLSearchParams(window.location.search);
-+  var supplied = params.get('token');
++  var supplied = params.get('token') || '';
 +  if (supplied) {
-+    try { window.localStorage.setItem(TOKEN_KEY, supplied); } catch (e) { /* private mode */ }
 +    params.delete('token');
 +    var rest = params.toString();
 +    window.history.replaceState(null, '', window.location.pathname + (rest ? '?' + rest : ''));
 +  }
 +
 +  function token() {
++    if (supplied) return supplied;
 +    try { return window.localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; }
 +  }
 +
@@ -1230,9 +1249,11 @@ index 0000000..4e5d6f7
 +        } else {
 +          show('error-card', false);
 +        }
-+        el('age').textContent = health.stale
-+          ? 'Reading ' + ago(health.ageSeconds)
-+          : 'Live';
++        el('age').textContent = health.mock
++          ? 'Simulated data'
++          : health.stale
++            ? 'Reading ' + ago(health.ageSeconds)
++            : 'Live';
 +      }
 +
 +      var snapshotResponse = await fetch('api/snapshot', { headers: headers, cache: 'no-store' });
@@ -1241,15 +1262,21 @@ index 0000000..4e5d6f7
 +      var payload = await snapshotResponse.json().catch(function () { return null; });
 +
 +      if (snapshotResponse.ok) {
-+        setStatus('Live', 'ok');
-+        banner('');
++        if (payload && payload.mock) {
++          // Never present simulated numbers as live inverter data.
++          setStatus('Simulated', 'bad');
++          banner('Simulated readings: no inverter is being read. Set settings.energy.inverterHost (or givtcpUrl) to show real data.');
++        } else {
++          setStatus('Live', 'ok');
++          banner('');
++        }
 +        render(payload);
 +        return;
 +      }
 +
 +      if (payload && payload.stale && payload.lastReading) {
 +        // A stale reading is shown, marked, rather than blanking the view.
-+        setStatus('Stale', 'warn');
++        setStatus(payload.mock ? 'Simulated' : 'Stale', payload.mock ? 'bad' : 'warn');
 +        banner((payload.error || 'No live reading.') + ' Showing the last reading instead.');
 +        render(payload.lastReading);
 +        return;
@@ -1298,8 +1325,27 @@ index 0000000..4e5d6f7
 +</script>
 +</body>
 +</html>
+diff --git a/src/main/ipc.js b/src/main/ipc.js
+index 5662b13..233c139 100644
+--- a/src/main/ipc.js
++++ b/src/main/ipc.js
+@@ -359,6 +359,14 @@ function createIpcLayer(container) {
+     }, 'ui-update').state.ui;
+   }));
+ 
++  /* The Energy tab embeds the local service, so it needs its address and the
++     bearer token. The token itself stays in the OS secret store. */
++  expose('helios:energy:info', guard('app.read', async () => {
++    const service = container.energy;
++    if (!service) return { running: false };
++    return { running: true, url: service.url, token: service.token, mock: service.mock === true };
++  }));
++
+   expose('helios:app:metrics', guard('app.read', async () => appMetrics()));
+ 
+   expose('helios:app:confirm:create', guard('app.read', async (payload) => {
 diff --git a/src/main/main.js b/src/main/main.js
-index f462a83..8e7b2bb 100644
+index f462a83..b21017d 100644
 --- a/src/main/main.js
 +++ b/src/main/main.js
 @@ -43,6 +43,7 @@ const isDev = process.argv.includes('--dev');
@@ -1310,7 +1356,7 @@ index f462a83..8e7b2bb 100644
  
  function log(message) {
    if (isDev || isSmoke) process.stdout.write(`[helios] ${message}\n`);
-@@ -281,6 +282,75 @@ function installGlobalSecurity() {
+@@ -281,6 +282,80 @@ function installGlobalSecurity() {
    });
  }
  
@@ -1332,10 +1378,20 @@ index f462a83..8e7b2bb 100644
 + * to show before the dongle is configured.
 + */
 +async function startEnergy(container) {
++  const configured = container.store.get().settings.energy || {};
++  const simulated = configured.mode === 'mock';
++
++  // Simulation is opt-in. Without an inverter and without an explicit mock mode
++  // there is nothing real to show, and a tab of invented numbers is worse than
++  // no tab at all, so the service does not start.
++  if (!simulated && !configured.inverterHost && !configured.givtcpUrl) {
++    log('energy service not started: set settings.energy.inverterHost or givtcpUrl');
++    return null;
++  }
++
 +  try {
-+    // energy-server.js is an ES module; the main process is CommonJS.
++    // energy-server.mjs is an ES module; the main process is CommonJS.
 +    const { startEnergyServer } = await import('./energy-server.mjs');
-+    const configured = (container.store.get().settings.energy) || {};
 +    const service = await startEnergyServer({
 +      port: configured.port,
 +      mode: configured.mode,
@@ -1346,14 +1402,11 @@ index f462a83..8e7b2bb 100644
 +      refreshSeconds: configured.refreshSeconds,
 +      staleAfterSeconds: configured.staleAfterSeconds,
 +      allowedOrigins: configured.allowedOrigins,
-+      token: configured.token || energyToken(),
++      token: energyToken(container.secrets),
 +      log: { warn: log, log },
 +    });
-+    const simulated = !configured.inverterHost && !configured.givtcpUrl;
-+    log(
-+      `energy service on ${service.url}` +
-+        (simulated ? ' (mock data: set settings.energy.inverterHost or givtcpUrl to read the inverter)' : '')
-+    );
++    container.energy = service; // the IPC layer hands this to the Energy tab
++    log(`energy service on ${service.url}${service.mock ? ' (simulated data)' : ''}`);
 +    return service;
 +  } catch (error) {
 +    log(`energy service did not start: ${error.message}`);
@@ -1362,23 +1415,21 @@ index f462a83..8e7b2bb 100644
 +}
 +
 +/**
-+ * A stable token for the energy service, so the Energy tab and Helios Control
-+ * only have to be given it once. Kept beside the app's other local state.
++ * The service's bearer token, kept in the OS secret store (DPAPI on Windows)
++ * like every other credential in the app. There is deliberately no plaintext
++ * file: if the OS cannot encrypt, the token lives in memory for this run only.
 + */
-+function energyToken() {
-+  const file = path.join(paths.DATA_DIR, 'energy-token.txt');
-+  try {
-+    const existing = fs.readFileSync(file, 'utf8').trim();
-+    if (existing) return existing;
-+  } catch {
-+    /* first run */
-+  }
++function energyToken(secrets) {
++  const label = 'energy-service-token';
++  const existing = secrets.list().find((entry) => entry.label === label);
++  const stored = existing ? secrets.get(existing.id) : null;
++  if (stored) return stored;
++
 +  const token = require('node:crypto').randomBytes(24).toString('base64url');
 +  try {
-+    fs.mkdirSync(paths.DATA_DIR, { recursive: true });
-+    fs.writeFileSync(file, token, 'utf8');
++    secrets.set(label, token, { scope: 'energy-service' });
 +  } catch (error) {
-+    log(`energy token could not be saved: ${error.message}`);
++    log(`energy token not saved: ${error.message}`);
 +  }
 +  return token;
 +}
@@ -1386,7 +1437,7 @@ index f462a83..8e7b2bb 100644
  if (!app.requestSingleInstanceLock() && !isSmoke) {
    app.quit();
  } else {
-@@ -304,6 +374,7 @@ if (!app.requestSingleInstanceLock() && !isSmoke) {
+@@ -304,6 +379,7 @@ if (!app.requestSingleInstanceLock() && !isSmoke) {
          return;
        }
        if (isDev) window.webContents.openDevTools({ mode: 'detach' });
@@ -1394,7 +1445,7 @@ index f462a83..8e7b2bb 100644
      } catch (error) {
        process.stderr.write(`[helios] boot failed: ${error.stack || error.message}\n`);
        app.exit(1);
-@@ -324,6 +395,14 @@ if (!app.requestSingleInstanceLock() && !isSmoke) {
+@@ -324,6 +400,14 @@ if (!app.requestSingleInstanceLock() && !isSmoke) {
        services.mqtt.closeAll();
        services.alexaAccount.stop();
      }
@@ -1409,6 +1460,20 @@ index f462a83..8e7b2bb 100644
    });
  }
  
+diff --git a/src/main/preload.js b/src/main/preload.js
+index 19d7284..03a1312 100644
+--- a/src/main/preload.js
++++ b/src/main/preload.js
+@@ -26,6 +26,9 @@ contextBridge.exposeInMainWorld('helios', {
+     update: (patch) => call('helios:app:ui:update', patch),
+   },
+   metrics: () => call('helios:app:metrics'),
++  energy: {
++    info: () => call('helios:energy:info'),
++  },
+   confirm: {
+     create: (kind, target, prompt) => call('helios:app:confirm:create', { kind, target, prompt }),
+   },
 diff --git a/src/renderer/index.html b/src/renderer/index.html
 index 3948eff..c6fed56 100644
 --- a/src/renderer/index.html
@@ -1421,6 +1486,20 @@ index 3948eff..c6fed56 100644
            <button class="nav-item" data-nav="devices"><span class="nav-glyph">▤</span>Devices</button>
            <button class="nav-item" data-nav="alexa"><span class="nav-glyph">◉</span>Alexa</button>
            <button class="nav-item" data-nav="discovery"><span class="nav-glyph">⌖</span>Discovery</button>
+diff --git a/src/renderer/js/api.js b/src/renderer/js/api.js
+index 6f75fe2..a8770b8 100644
+--- a/src/renderer/js/api.js
++++ b/src/renderer/js/api.js
+@@ -34,6 +34,9 @@ export const api = {
+     update: (patch) => call(bridge.ui.update(patch)),
+   },
+   metrics: () => call(bridge.metrics()),
++  energy: {
++    info: () => call(bridge.energy.info()),
++  },
+   confirm: (kind, target, prompt) => call(bridge.confirm.create(kind, target, prompt)),
+   openExternal: (url) => call(bridge.openExternal(url)),
+   clipboard: {
 diff --git a/src/renderer/js/app.js b/src/renderer/js/app.js
 index 90362ff..5779e9a 100644
 --- a/src/renderer/js/app.js
@@ -1451,76 +1530,47 @@ index 90362ff..5779e9a 100644
    discovery: 'Discovery',
 diff --git a/src/renderer/js/views/energy.js b/src/renderer/js/views/energy.js
 new file mode 100644
-index 0000000..5af36c1
+index 0000000..e8014d5
 --- /dev/null
 +++ b/src/renderer/js/views/energy.js
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,78 @@
 +/* Energy view: the local inverter service, embedded.
-+   The service (energy-server.js) serves its own status page at /view, so this
-+   tab embeds it rather than duplicating the dashboard. A webview has its own
-+   origin, so the renderer CSP does not apply and the page talks to the energy
-+   API directly — no IPC, no token handling in the main process. */
++   The service serves its own status page at /view, so this tab embeds it rather
++   than duplicating the dashboard. A webview has its own origin, so the renderer
++   CSP does not apply. The address and token come from the main process — the
++   token lives in the OS secret store — so there is no URL box to get wrong and
++   no token to paste. */
++import { api } from '../api.js';
 +import { h } from '../util.js';
-+import { textInput } from '../ui.js';
-+
-+const DEFAULT_URL = 'http://127.0.0.1:8484/view';
-+const URL_KEY = 'helios.energy.url';
-+
-+function savedUrl() {
-+  try {
-+    return localStorage.getItem(URL_KEY) || DEFAULT_URL;
-+  } catch {
-+    return DEFAULT_URL;
-+  }
-+}
-+
-+function rememberUrl(url) {
-+  try {
-+    localStorage.setItem(URL_KEY, url);
-+  } catch {
-+    /* storage blocked: the tab still works for this session */
-+  }
-+}
 +
 +export function render(host) {
-+  let frame = null;
++  const status = h('div', { class: 'hint' }, 'Connecting to the energy service…');
++  const copy = h('button', { class: 'ghost small', onclick: copyToken }, 'Copy token');
++  copy.hidden = true;
 +
-+  const input = textInput(savedUrl(), { placeholder: DEFAULT_URL, spellcheck: 'false' });
-+  const status = h('div', { class: 'hint' }, 'Loading the local energy service…');
++  const frame = document.createElement('webview');
++  frame.className = 'embed energy-embed';
++  frame.setAttribute('partition', 'helios-embed-energy');
++  frame.setAttribute('aria-label', 'Inverter readings');
++  frame.style.width = '100%';
++  frame.style.height = '66vh';
++  frame.style.marginTop = '10px';
 +
-+  function mount(url) {
-+    if (frame) frame.remove();
++  let info = null;
 +
-+    frame = document.createElement('webview');
-+    frame.className = 'embed energy-embed';
-+    frame.setAttribute('partition', 'helios-embed-energy');
-+    frame.setAttribute('src', url);
-+    frame.setAttribute('aria-label', 'Live inverter readings');
-+    frame.style.width = '100%';
-+    frame.style.height = '66vh';
-+    frame.style.marginTop = '10px';
-+
-+    frame.addEventListener('dom-ready', () => {
-+      status.textContent = 'Connected to ' + url;
-+    });
-+    frame.addEventListener('did-fail-load', (event) => {
-+      // -3 is an aborted load, which is what pressing Reload causes.
-+      if (event.errorCode === -3) return;
-+      status.textContent =
-+        'Could not load ' + url + '. Is the energy service running? ' +
-+        'For a dry run: node energy-server.js --mock (from src/main).';
-+    });
-+
-+    host.append(frame);
++  function copyToken() {
++    if (info) api.clipboard.write(info.token);
 +  }
 +
-+  function load() {
-+    const url = input.value.trim() || DEFAULT_URL;
-+    input.value = url;
-+    rememberUrl(url);
-+    status.textContent = 'Loading ' + url;
-+    mount(url);
-+  }
++  frame.addEventListener('dom-ready', () => {
++    if (info && info.mock) return; // never overwrite the simulated-data warning
++    if (info) status.textContent = 'Reading from ' + info.url;
++  });
++
++  frame.addEventListener('did-fail-load', (event) => {
++    if (event.errorCode === -3) return; // aborted load, not a failure
++    status.textContent = 'Could not reach the energy service. Check the log for why it did not start.';
++  });
 +
 +  host.append(
 +    h(
@@ -1530,33 +1580,36 @@ index 0000000..5af36c1
 +      h(
 +        'div',
 +        { class: 'hint' },
-+        'Live inverter readings from the local energy service on this PC. ' +
-+          'Reads cost no GivEnergy API calls, and this keeps working when the ' +
-+          'cloud allowance is spent.'
++        'Inverter readings from the local energy service on this PC. They cost no ' +
++          'GivEnergy API calls, so they keep working when the cloud allowance is spent.'
 +      )
 +    ),
-+    h(
-+      'div',
-+      { class: 'row' },
-+      input,
-+      h('button', { class: 'ghost small', onclick: load }, 'Load'),
-+      h('button', { class: 'ghost small', onclick: () => frame && frame.reload() }, 'Reload'),
-+      h(
-+        'button',
-+        {
-+          class: 'ghost small',
-+          onclick: () => window.open(input.value.trim() || DEFAULT_URL, '_blank', 'noopener'),
-+        },
-+        'Open in browser'
-+      )
-+    ),
-+    status
++    h('div', { class: 'row' }, status, copy),
++    frame
 +  );
 +
-+  mount(input.value);
++  api.energy
++    .info()
++    .then((result) => {
++      if (!result || !result.running) {
++        status.textContent =
++          'The energy service is not running. Set settings.energy.inverterHost (or givtcpUrl) and restart.';
++        return;
++      }
++      info = result;
++      status.textContent = result.mock
++        ? 'Simulated data: no inverter is configured, so these numbers are not real.'
++        : 'Reading from ' + result.url;
++      copy.hidden = false;
++      // The page keeps the token in memory for the session, never on disk.
++      frame.setAttribute('src', `${result.url}/view?token=${encodeURIComponent(result.token)}`);
++    })
++    .catch((error) => {
++      status.textContent = error.message;
++    });
 +
 +  return () => {
-+    if (frame) frame.remove();
++    frame.remove();
 +  };
 +}
 -- 

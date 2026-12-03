@@ -566,6 +566,14 @@ async function viewHtml() {
   return cachedView;
 }
 
+/**
+ * A simulated reading must never pass for a real one, so the marker travels
+ * with the payload instead of living only in /api/health.
+ */
+function markedReading(reading, source) {
+  return source.source === 'mock' ? { ...reading, mock: true } : reading;
+}
+
 function sendJson(res, status, body) {
   const payload = JSON.stringify(body);
   res.writeHead(status, {
@@ -746,11 +754,12 @@ export function createEnergyServer(config = {}) {
           stale: true,
           ageSeconds,
           lastReading: state.snapshot,
+          mock: source.source === 'mock' || undefined,
         });
         return;
       }
 
-      sendJson(res, 200, { ...state.snapshot, ageSeconds });
+      sendJson(res, 200, markedReading({ ...state.snapshot, ageSeconds }, source));
       return;
     }
 
@@ -789,6 +798,7 @@ export async function startEnergyServer(config = {}) {
 
   return {
     ...built,
+    mock: source.source === 'mock',
     port,
     url: `http://${displayHost}:${port}`,
     async close() {

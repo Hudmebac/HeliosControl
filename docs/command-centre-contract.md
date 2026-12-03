@@ -108,6 +108,9 @@ Rules that matter:
 - `timestamp` is epoch milliseconds of the reading.
 - `evCharger` may be omitted when no charger exists; the app substitutes an
   "unavailable" card.
+- `mock: true` means the reading is **simulated** — the service is running its
+  mock source, not reading an inverter. The app must say so rather than present
+  the numbers as live. Absent means real.
 - `today` totals are kWh and may be omitted.
 
 Helios Control validates that `battery.percentage` is a number and that `grid`

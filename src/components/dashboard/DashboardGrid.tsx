@@ -541,6 +541,18 @@ export function DashboardGrid({ apiKey }: DashboardGridProps) {
 
   return (
     <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+      {data.mock && (
+        <div className="md:col-span-3">
+          <Alert className="border-red-500/50 bg-red-50 text-red-900 dark:bg-red-950/30 dark:text-red-200 [&>svg]:text-red-600">
+            <AlertTriangle className="h-4 w-4" />
+            <AlertTitle>Simulated data</AlertTitle>
+            <AlertDescription>
+              Command Centre is running in mock mode, so these numbers are generated, not read
+              from your inverter. Give it an inverter host or GivTCP URL to see real readings.
+            </AlertDescription>
+          </Alert>
+        </div>
+      )}
       {stale && (
         <div className="md:col-span-3">
           <Alert className="border-amber-500/50 bg-amber-50 text-amber-900 dark:bg-amber-950/30 dark:text-amber-200 [&>svg]:text-amber-600">

@@ -6,9 +6,12 @@ top of Command Centre's `main` (`6f25771`). It touches only:
 ```
 src/main/energy-server.mjs        new  (the local inverter service)
 src/main/energy-view.html         new  (the status page it serves)
-src/main/main.js                  +79  start/stop the service, stable token
+src/main/main.js                  start/stop the service, token, no silent mock
+src/main/ipc.js                   +10  the one channel the tab needs
+src/main/preload.js               +3   bridge for that channel
 src/renderer/index.html           +1   sidebar entry
 src/renderer/js/app.js            +3   view import, VIEWS, TITLES
+src/renderer/js/api.js            +3   client side of that channel
 src/renderer/js/views/energy.js   new  the Energy view
 ```
 
@@ -34,16 +37,26 @@ git push -u origin energy-tab
 If `git am` complains about identity, set it once:
 `git config user.name "Hudmebac"` / `git config user.email "you@example.com"`.
 
-## What happens on start
+## Nothing is simulated behind your back
 
-- The service listens on `0.0.0.0:8484` (LAN-visible, bearer token required).
-- **Mock mode until configured** — with no `settings.energy.inverterHost` or
-  `givtcpUrl` the numbers are simulated, so the tab has something to show. The
-  log says so on every start.
-- The token is generated once and kept in `data/energy-token.txt` (override the
-  data directory with `HELIOS_DATA_DIR`). The Energy tab asks for it once.
-- Failures are logged, never fatal: a busy port or a missing adapter still lets
-  Commands Centre open.
+- With no inverter configured the service **does not start**, and the tab says
+  so. There is no fallback to invented numbers.
+- Simulation runs only if you ask for it: `"mode": "mock"` in `settings.energy`
+  (or `node src/main/energy-server.mjs --mock` for a standalone dry run).
+- When it is on, every reading carries `mock: true`, the page shows a red
+  **Simulated** pill and a banner that will not go away, and Helios Control
+  shows a "Simulated data" alert above the dashboard.
+
+## Where the token lives
+
+In the OS secret store with your other credentials — DPAPI on Windows, under the
+label `energy-service-token`. There is no token file. If Windows cannot encrypt,
+the token is generated for that run and only kept in memory; the log says so.
+
+The Energy tab gets its address and token from the main process, so there is
+nothing to type. To point Helios Control at the service, press **Copy token** in
+the tab (it goes to the clipboard) and paste it into Settings → Data Source →
+Command Centre alongside `http://<pc-ip>:8484`.
 
 ## Turn on real readings
 
@@ -66,17 +79,15 @@ or, if GivTCP already owns the dongle:
 
 Only one client may talk to port 8899: stop GivTCP if you use `modbus`.
 
-## Pointing Helios Control at it
-
-Settings → Data Source → Command Centre, address `http://<pc-ip>:8484`, token
-from `data/energy-token.txt`. From outside the house, put a tunnel in front of
-8484 (Cloudflare Tunnel or Tailscale) and use the tunnel's HTTPS address.
+From outside the house, put a tunnel in front of 8484 (Cloudflare Tunnel or
+Tailscale) and use the tunnel's HTTPS address in Helios Control.
 
 ## If the tab is blank
 
 | Symptom | Cause |
 | --- | --- |
-| "Could not load …" | Service did not start — check the log line, and that 8484 is free |
-| Token prompt returns | Token differs from `data/energy-token.txt` |
+| "The energy service is not running" | Nothing configured yet — see above |
+| "Could not reach the energy service" | Did not start, or 8484 is taken; the log names the reason |
 | `500` in the frame | `energy-view.html` was not copied beside the server |
-| Numbers never change | Simulated data — no inverter configured yet |
+| Numbers never change | The inverter is not answering; the page shows **Stale** and the last reading's age |
+| Red **Simulated** pill | `mode: "mock"` — that data is generated |

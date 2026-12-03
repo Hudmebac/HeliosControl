@@ -160,17 +160,20 @@
 
   function el(id) { return document.getElementById(id); }
 
-  // A tab can hand the token over in the URL; keep it, then forget the URL copy.
+  // A tab can hand the token over in the URL. Keep it for this page load only and
+  // drop it from the address bar: it belongs in the app's OS secret store, so it
+  // must not be copied into this profile's plaintext storage. A token the user
+  // types in themselves is still remembered, for a normal browser.
   var params = new URLSearchParams(window.location.search);
-  var supplied = params.get('token');
+  var supplied = params.get('token') || '';
   if (supplied) {
-    try { window.localStorage.setItem(TOKEN_KEY, supplied); } catch (e) { /* private mode */ }
     params.delete('token');
     var rest = params.toString();
     window.history.replaceState(null, '', window.location.pathname + (rest ? '?' + rest : ''));
   }
 
   function token() {
+    if (supplied) return supplied;
     try { return window.localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; }
   }
 
@@ -297,9 +300,11 @@
         } else {
           show('error-card', false);
         }
-        el('age').textContent = health.stale
-          ? 'Reading ' + ago(health.ageSeconds)
-          : 'Live';
+        el('age').textContent = health.mock
+          ? 'Simulated data'
+          : health.stale
+            ? 'Reading ' + ago(health.ageSeconds)
+            : 'Live';
       }
 
       var snapshotResponse = await fetch('api/snapshot', { headers: headers, cache: 'no-store' });
@@ -308,15 +313,21 @@
       var payload = await snapshotResponse.json().catch(function () { return null; });
 
       if (snapshotResponse.ok) {
-        setStatus('Live', 'ok');
-        banner('');
+        if (payload && payload.mock) {
+          // Never present simulated numbers as live inverter data.
+          setStatus('Simulated', 'bad');
+          banner('Simulated readings: no inverter is being read. Set settings.energy.inverterHost (or givtcpUrl) to show real data.');
+        } else {
+          setStatus('Live', 'ok');
+          banner('');
+        }
         render(payload);
         return;
       }
 
       if (payload && payload.stale && payload.lastReading) {
         // A stale reading is shown, marked, rather than blanking the view.
-        setStatus('Stale', 'warn');
+        setStatus(payload.mock ? 'Simulated' : 'Stale', payload.mock ? 'bad' : 'warn');
         banner((payload.error || 'No live reading.') + ' Showing the last reading instead.');
         render(payload.lastReading);
         return;

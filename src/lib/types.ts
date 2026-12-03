@@ -35,6 +35,8 @@ export interface DailyEnergyTotals {
 
 
 export interface RealTimeData {
+  /** True when Command Centre answered from its mock source, not the inverter. */
+  mock?: boolean;
   homeConsumption: Metric;
   solarGeneration: Metric;
   battery: BatteryStatus;
