@@ -13,7 +13,7 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { useForm } from "react-hook-form";
 import * as z from "zod";
 import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage } from "@/components/ui/form";
-import { KeyRound, Upload, Download, Trash2, Loader2 } from "lucide-react";
+import { KeyRound, Upload, Download, Trash2, Loader2, ClipboardPaste } from "lucide-react";
 
 const apiKeyFormSchema = z.object({
   apiKey: z.string().min(1, "API Key is required."),
@@ -34,6 +34,9 @@ export function ApiKeyForm() {
   } = useApiKey();
   const { toast } = useToast();
   const fileInputRef = useRef<HTMLInputElement>(null);
+  // The stored key the form was last synced from. Resetting on every change of
+  // `isProcessingNewKey` used to wipe a paste that had just landed.
+  const syncedKeyRef = useRef<string | null>(null);
 
   const form = useForm<ApiKeyFormValues>({
     resolver: zodResolver(apiKeyFormSchema),
@@ -42,12 +45,31 @@ export function ApiKeyForm() {
     },
   });
 
-  // Update form if apiKey from hook changes (e.g., after import or initial load)
+  // Only resync when the saved key itself changes (import, clear, first load).
+  // Anyone editing the field keeps what they typed, paste included.
   useEffect(() => {
-    if (!isProcessingNewKey) { // Avoid resetting form while processing, could clear user input if they type fast
-        form.reset({ apiKey: apiKey || "" });
-    }
+    if (isProcessingNewKey) return;
+    if (syncedKeyRef.current === apiKey) return;
+    syncedKeyRef.current = apiKey;
+    form.reset({ apiKey: apiKey || "" });
   }, [apiKey, form, isProcessingNewKey]);
+
+  const pasteFromClipboard = async () => {
+    try {
+      const text = (await navigator.clipboard.readText()).trim();
+      if (!text) throw new Error("The clipboard is empty.");
+      form.setValue("apiKey", text, { shouldValidate: true, shouldDirty: true });
+      toast({ title: "Pasted", description: `${text.length} characters read from the clipboard.` });
+    } catch (error: any) {
+      toast({
+        title: "Could not read the clipboard",
+        description:
+          error?.message ||
+          "The browser blocked clipboard access. Click the field and press Ctrl+V instead.",
+        variant: "destructive",
+      });
+    }
+  };
 
   const onSubmit = async (data: ApiKeyFormValues) => {
     try {
@@ -144,7 +166,26 @@ export function ApiKeyForm() {
               <FormItem>
                 <FormLabel htmlFor="apiKey">GivEnergy API Key</FormLabel>
                 <FormControl>
-                  <Input id="apiKey" type="password" placeholder="Enter your API key" {...field} />
+                  <Input
+                    id="apiKey"
+                    type="password"
+                    placeholder="Enter your API key"
+                    autoComplete="off"
+                    spellCheck={false}
+                    {...field}
+                    onPaste={(event) => {
+                      // Handle the paste here rather than trusting the form
+                      // library to see it: a blocked or ignored paste is
+                      // indistinguishable from a dead field.
+                      const text = event.clipboardData.getData("text").trim();
+                      if (!text) return;
+                      event.preventDefault();
+                      form.setValue("apiKey", text, {
+                        shouldValidate: true,
+                        shouldDirty: true,
+                      });
+                    }}
+                  />
                 </FormControl>
                 <FormMessage />
               </FormItem>
@@ -160,6 +201,9 @@ export function ApiKeyForm() {
           />
         <div className="flex flex-col sm:flex-row justify-between gap-2 pt-2">
           <div className="flex gap-2 flex-wrap">
+            <Button type="button" variant="outline" onClick={() => void pasteFromClipboard()} disabled={isProcessingNewKey}>
+              <ClipboardPaste className="mr-2 h-4 w-4" /> Paste
+            </Button>
             <Button type="button" variant="outline" onClick={handleImportClick} disabled={isProcessingNewKey}>
               <Upload className="mr-2 h-4 w-4" /> Import
             </Button>
