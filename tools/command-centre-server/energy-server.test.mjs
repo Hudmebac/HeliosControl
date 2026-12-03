@@ -605,7 +605,8 @@ test('the key report names every register the local code relies on', async () =>
           // Deliberately the wrong case for one key: reads cope, writes would not.
           charge_start_time_slot_1: '00:30',
           Charge_end_time_slot_1: '04:30',
-          Battery_Reserve: 8,
+          // GivTCP sometimes only exposes the alias: still found, not missing.
+          battery_pause_soc: 12,
           Solar_Power: 1200,
         },
       })
@@ -633,11 +634,17 @@ test('the key report names every register the local code relies on', async () =>
 
     assert.equal(data.expectedCount, 23);
     assert.equal(data.foundCount, 3);
-    assert.equal(data.found.Battery_Reserve.foundAs, 'Battery_Reserve');
+    // An alias counts as found: reads use it, and the write name is reported next to it.
+    assert.equal(data.found.battery_reserve.foundAs, 'battery_pause_soc');
+    assert.equal(data.found.battery_reserve.write, 'Battery_Reserve');
+    assert.equal(data.found.battery_reserve.viaAlias, true);
+    assert.equal(data.found.battery_reserve.value, 12);
     // Case difference is reported, not hidden by the case-insensitive read.
-    assert.equal(data.found.Charge_start_time_slot_1.foundAs, 'charge_start_time_slot_1');
-    assert.ok(data.missing.includes('Discharge_Target_SOC'));
-    assert.ok(data.missing.includes('Charge_Target_SOC'));
+    assert.equal(data.found.charge_start_time_slot_1.foundAs, 'charge_start_time_slot_1');
+    assert.equal(data.found.charge_start_time_slot_1.viaAlias, false);
+    assert.ok(!data.missing.includes('battery_reserve'));
+    assert.ok(data.missing.includes('discharge_target_soc'));
+    assert.ok(data.missing.includes('charge_target_soc'));
     assert.ok(data.availableKeys.includes('Solar_Power'));
   } finally {
     await energy.close();

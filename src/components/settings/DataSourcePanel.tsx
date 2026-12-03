@@ -233,16 +233,15 @@ export function DataSourcePanel() {
               reads return empty values and writes are refused.
             </p>
           )}
-          {Object.entries(keyReport.found).filter(([expected, hit]) => hit.foundAs !== expected)
-            .length > 0 && (
+          {Object.entries(keyReport.found).filter(([, hit]) => hit.foundAs !== hit.write).length >
+            0 && (
             <p className="break-words text-amber-600">
-              Different spelling:{" "}
+              Read under a different name:{" "}
               {Object.entries(keyReport.found)
-                .filter(([expected, hit]) => hit.foundAs !== expected)
-                .map(([expected, hit]) => `${expected} → ${hit.foundAs}`)
-                .join(", ")}
-              . Reads work because they ignore case; writes send the name on the left, so they may
-              be refused.
+                .filter(([, hit]) => hit.foundAs !== hit.write)
+                .map(([id, hit]) => `${id} read as ${hit.foundAs}, written as ${hit.write}`)
+                .join("; ")}
+              . Values still work; a write may be refused until the names match.
             </p>
           )}
           <details>

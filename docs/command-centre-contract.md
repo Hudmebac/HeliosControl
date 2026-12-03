@@ -207,12 +207,20 @@ GivTCP refuses. Register names are sent in GivTCP's own casing
 Answers which register names the service can actually see:
 
 ```json
-{ "data": { "expectedCount": 23, "foundCount": 21,
-  "found": { "Charge_start_time_slot_1": { "foundAs": "charge_start_time_slot_1", "value": "00:30" } },
-  "missing": ["Discharge_Target_SOC"], "availableKeyCount": 412, "availableKeys": ["..."] },
+{ "data": { "expectedCount": 23, "foundCount": 22,
+  "found": { "battery_reserve": {
+    "foundAs": "battery_pause_soc", "write": "Battery_Reserve",
+    "viaAlias": true, "value": 8 } },
+  "missing": ["discharge_target_soc"], "availableKeyCount": 412,
+  "availableKeys": ["..."] },
   "source": "givtcp" }
 ```
 
-`foundAs` is the key `/readData` actually used. Reads are case-insensitive, writes
-are not, so a `foundAs` that differs from the name is a read that works and a
-write that may be refused. `501` without GivTCP, `502` when `/readData` fails.
+The list of registers, each one's read aliases and its write name come from a
+single table in the service, which the readers and writers also use, so the
+report cannot drift from what the code actually does.
+
+`foundAs` is the key `/readData` actually used and `viaAlias` says it was reached
+through a non-canonical alias. Reads are case-insensitive, writes are not, so a
+`foundAs` that differs from `write` is a read that works and a write that may be
+refused. `501` without GivTCP, `502` when `/readData` fails.

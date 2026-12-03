@@ -152,8 +152,10 @@ service uses (charge and discharge slots 1-3, both enable flags, and the three
 battery options):
 
 - `foundCount` / `expectedCount` - how many it found.
-- `found` - each name and the exact key `/readData` used (e.g. `foundAs`).
-- `missing` - names GivTCP does not return; anything needing these fails.
+- `found` - each register with `foundAs` (the key `/readData` used), `write` (the
+  name a write sends) and `viaAlias`. A register found only through an alias such
+  as `battery_pause_soc` counts as found, because the readers try every alias.
+- `missing` - registers no alias matches; anything needing these fails.
 - `availableKeys` - every key `/readData` returned, so the right names can be
   matched up by eye.
 

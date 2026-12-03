@@ -1,4 +1,4 @@
-From f39ce7d91d27057c59037da1ab2acde40d2f6e6e Mon Sep 17 00:00:00 2001
+From 50eb239fa6d736206ef5863ecfe70335d3e81c27 Mon Sep 17 00:00:00 2001
 From: heliosheggie <heliosheggie@gmail.com>
 Date: Thu, 3 Dec 2026 20:49:48 +0000
 Subject: [PATCH] feat(energy): add the Energy side tab and the local energy
@@ -25,26 +25,26 @@ file with ES module syntax warns on every boot.
 Generated with Codebuff 🤖
 Co-Authored-By: Codebuff <noreply@codebuff.com>
 ---
- src/main/energy-server.mjs      | 1211 +++++++++++++++++++++++++++++++
- src/main/energy-view.html       |  378 ++++++++++
+ src/main/energy-server.mjs      | 1276 +++++++++++++++++++++++++++++++
+ src/main/energy-view.html       |  378 +++++++++
  src/main/ipc.js                 |    8 +
- src/main/main.js                |   84 +++
+ src/main/main.js                |   84 ++
  src/main/preload.js             |    3 +
  src/renderer/index.html         |    1 +
  src/renderer/js/api.js          |    3 +
  src/renderer/js/app.js          |    3 +
  src/renderer/js/views/energy.js |   78 ++
- 9 files changed, 1769 insertions(+)
+ 9 files changed, 1834 insertions(+)
  create mode 100644 src/main/energy-server.mjs
  create mode 100644 src/main/energy-view.html
  create mode 100644 src/renderer/js/views/energy.js
 
 diff --git a/src/main/energy-server.mjs b/src/main/energy-server.mjs
 new file mode 100644
-index 0000000..2c064f2
+index 0000000..14eb31d
 --- /dev/null
 +++ b/src/main/energy-server.mjs
-@@ -0,0 +1,1211 @@
+@@ -0,0 +1,1276 @@
 +#!/usr/bin/env node
 +import * as nodeFs from 'node:fs/promises';
 +/**
@@ -349,53 +349,132 @@ index 0000000..2c064f2
 +}
 +
 +/** Battery options as GivTCP reports them; the same three keys it can write. */
-+/** Every GivTCP name the local code reads or writes. */
-+function expectedGivTcpKeys() {
-+  const keys = [];
-+  for (const kind of ['Charge', 'Discharge']) {
-+    for (const slot of [1, 2, 3]) {
-+      keys.push(
-+        `${kind}_start_time_slot_${slot}`,
-+        `${kind}_end_time_slot_${slot}`,
-+        `${kind}_target_soc_${slot}`
-+      );
++/**
++ * Every inverter register this service touches, in one place.
++ *
++ * `read` is the alias list the readers try, most canonical first; `write` is the
++ * name sent to GivTCP, which matches it exactly. The key report, the readers and
++ * the writers all come from this table, so they cannot disagree.
++ */
++const GIVTCP_REGISTERS = Object.freeze(
++  (() => {
++    const list = [];
++    for (const kind of ['charge', 'discharge']) {
++      const prefix = kind === 'charge' ? 'Charge' : 'Discharge';
++      for (const slot of [1, 2, 3]) {
++        list.push(
++          {
++            id: `${kind}_start_time_slot_${slot}`,
++            read: [`${kind}_start_time_slot_${slot}`],
++            write: `${prefix}_start_time_slot_${slot}`,
++          },
++          {
++            id: `${kind}_end_time_slot_${slot}`,
++            read: [`${kind}_end_time_slot_${slot}`],
++            write: `${prefix}_end_time_slot_${slot}`,
++          },
++          {
++            id: `${kind}_target_soc_${slot}`,
++            read: [`${kind}_target_soc_${slot}`, `${kind}_target_soc_slot_${slot}`],
++            write: `${prefix}_target_soc_${slot}`,
++          }
++        );
++      }
++      list.push({
++        id: `${kind}_enable`,
++        read: [`${kind}_enable`, `enable_${kind}`],
++        write: `${prefix}_enable`,
++      });
 +    }
-+    keys.push(`${kind}_enable`);
-+  }
-+  keys.push('Battery_Reserve', 'Charge_Target_SOC', 'Discharge_Target_SOC');
-+  return keys;
++    list.push(
++      {
++        id: 'battery_reserve',
++        read: ['battery_reserve', 'battery_reserve_soc', 'battery_pause_soc'],
++        write: 'Battery_Reserve',
++      },
++      {
++        id: 'charge_target_soc',
++        read: ['charge_target_soc', 'charge_target_soc_1'],
++        write: 'Charge_Target_SOC',
++      },
++      {
++        id: 'discharge_target_soc',
++        read: ['discharge_target_soc', 'discharge_target_soc_1'],
++        write: 'Discharge_Target_SOC',
++      }
++    );
++    return list;
++  })()
++);
++
++const GIVTCP_BY_ID = new Map(GIVTCP_REGISTERS.map((entry) => [entry.id, entry]));
++
++function givTcpRegister(id) {
++  const entry = GIVTCP_BY_ID.get(id);
++  if (!entry) throw new Error(`Unknown GivTCP register "${id}"`);
++  return entry;
 +}
 +
-+/** The exact key /readData used for a name, so casing differences are visible. */
-+function findEntry(result, name) {
-+  const target = String(name).toLowerCase();
-+  for (const [key, value] of Object.entries(result ?? {})) {
-+    if (key.toLowerCase() === target) return { key, value };
++/** Read a register, trying every alias the table lists for it. */
++function readRegister(result, id) {
++  return findKey(result, givTcpRegister(id).read);
++}
++
++/** The name a write must send. */
++function writeName(id) {
++  return givTcpRegister(id).write;
++}
++
++/** The key /readData used for an alias list, so casing differences stay visible. */
++function findEntry(result, aliases) {
++  const keys = Object.keys(result ?? {});
++  for (const alias of aliases) {
++    const target = String(alias).toLowerCase();
++    const hit = keys.find((key) => key.toLowerCase() === target);
++    if (hit) return { key: hit, value: result[hit] };
 +  }
 +  return null;
 +}
 +
++function batteryOptionsFromGivTcp(result) {
++  return {
++    reservePercent: clampPercent(readRegister(result, 'battery_reserve'), 4),
++    chargeTargetPercent: clampPercent(readRegister(result, 'charge_target_soc'), 100),
++    dischargeTargetPercent: clampPercent(
++      readRegister(result, 'discharge_target_soc'),
++      4
++    ),
++  };
++}
++
 +/**
-+ * Which of the names this service depends on exist in /readData.
++ * Which registers exist in /readData, and under what name.
 + *
-+ * Reads use aliases and ignore case; writes need GivTCP's own casing, so a key
-+ * reported under a different name than expected is a read that works and a write
-+ * that will not.
++ * A register found through an alias is present - reporting it missing would be
++ * wrong - but its `foundAs` will differ from the name a write sends, which is
++ * what the caller needs to know.
 + */
 +function describeGivTcpKeys(result) {
-+  const expected = expectedGivTcpKeys();
 +  const found = {};
 +  const missing = [];
 +
-+  for (const name of expected) {
-+    const entry = findEntry(result, name);
-+    if (entry) found[name] = { foundAs: entry.key, value: entry.value };
-+    else missing.push(name);
++  for (const entry of GIVTCP_REGISTERS) {
++    const hit = findEntry(result, entry.read);
++    if (hit) {
++      found[entry.id] = {
++        foundAs: hit.key,
++        write: entry.write,
++        viaAlias: hit.key.toLowerCase() !== entry.write.toLowerCase(),
++        value: hit.value,
++      };
++    } else {
++      missing.push(entry.id);
++    }
 +  }
 +
 +  const available = Object.keys(result ?? {}).sort();
 +  return {
-+    expectedCount: expected.length,
++    expectedCount: GIVTCP_REGISTERS.length,
 +    foundCount: Object.keys(found).length,
 +    found,
 +    missing,
@@ -404,34 +483,15 @@ index 0000000..2c064f2
 +  };
 +}
 +
-+function batteryOptionsFromGivTcp(result) {
-+  return {
-+    reservePercent: clampPercent(
-+      findKey(result, ['battery_reserve', 'battery_reserve_soc', 'battery_pause_soc']),
-+      4
-+    ),
-+    chargeTargetPercent: clampPercent(
-+      findKey(result, ['charge_target_soc', 'charge_target_soc_1']),
-+      100
-+    ),
-+    dischargeTargetPercent: clampPercent(
-+      findKey(result, ['discharge_target_soc', 'discharge_target_soc_1']),
-+      4
-+    ),
-+  };
-+}
-+
 +function presetsFromGivTcp(result, presetId) {
 +  const kind = presetId === 'timed-charge' ? 'charge' : 'discharge';
 +  const slots = [];
 +
 +  for (const n of [1, 2, 3]) {
-+    const start = findKey(result, [`${kind}_start_time_slot_${n}`]);
-+    const end = findKey(result, [`${kind}_end_time_slot_${n}`]);
++    const start = readRegister(result, `${kind}_start_time_slot_${n}`);
++    const end = readRegister(result, `${kind}_end_time_slot_${n}`);
 +    if (start === undefined && end === undefined) continue;
-+    const percent = num(
-+      findKey(result, [`${kind}_target_soc_${n}`, `${kind}_target_soc_slot_${n}`])
-+    );
++    const percent = num(readRegister(result, `${kind}_target_soc_${n}`));
 +    slots.push({
 +      start_time: toHhMm(start),
 +      end_time: toHhMm(end),
@@ -440,7 +500,7 @@ index 0000000..2c064f2
 +  }
 +
 +  return {
-+    enabled: truthy(findKey(result, [`${kind}_enable`, `enable_${kind}`])),
++    enabled: truthy(readRegister(result, `${kind}_enable`)),
 +    slots,
 +  };
 +}
@@ -498,15 +558,14 @@ index 0000000..2c064f2
 +    async writeBatteryOptions(options) {
 +      // Same register names the read uses, so a read-back confirms the write.
 +      await writeRegisters({
-+        Battery_Reserve: clampPercent(options?.reservePercent, 4),
-+        Charge_Target_SOC: clampPercent(options?.chargeTargetPercent, 100),
-+        Discharge_Target_SOC: clampPercent(options?.dischargeTargetPercent, 4),
++        [writeName('battery_reserve')]: clampPercent(options?.reservePercent, 4),
++        [writeName('charge_target_soc')]: clampPercent(options?.chargeTargetPercent, 100),
++        [writeName('discharge_target_soc')]: clampPercent(options?.dischargeTargetPercent, 4),
 +      });
 +      return this.readBatteryOptions();
 +    },
 +    async writePreset(presetId, settings) {
-+      // GivTCP matches register names exactly on a write, so use its casing.
-+      const prefix = presetId === 'timed-charge' ? 'Charge' : 'Discharge';
++      const kind = presetId === 'timed-charge' ? 'charge' : 'discharge';
 +      const slots = Array.isArray(settings?.slots) ? settings.slots.slice(0, 3) : [];
 +      const registers = {};
 +
@@ -515,11 +574,17 @@ index 0000000..2c064f2
 +      for (let index = 0; index < 3; index += 1) {
 +        const slot = slots[index];
 +        const n = index + 1;
-+        registers[`${prefix}_start_time_slot_${n}`] = slot ? toHhMm(slot.start_time) : '00:00';
-+        registers[`${prefix}_end_time_slot_${n}`] = slot ? toHhMm(slot.end_time) : '00:00';
-+        registers[`${prefix}_target_soc_${n}`] = slot ? clampPercent(slot.percent_limit, 100) : 4;
++        registers[writeName(`${kind}_start_time_slot_${n}`)] = slot
++          ? toHhMm(slot.start_time)
++          : '00:00';
++        registers[writeName(`${kind}_end_time_slot_${n}`)] = slot
++          ? toHhMm(slot.end_time)
++          : '00:00';
++        registers[writeName(`${kind}_target_soc_${n}`)] = slot
++          ? clampPercent(slot.percent_limit, 100)
++          : 4;
 +      }
-+      registers[`${prefix}_enable`] = settings?.enabled ? 1 : 0;
++      registers[writeName(`${kind}_enable`)] = settings?.enabled ? 1 : 0;
 +
 +      await writeRegisters(registers);
 +      return presetsFromGivTcp(registers, presetId);

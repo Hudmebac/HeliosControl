@@ -164,7 +164,10 @@ export async function getLocalPreset(
 export interface GivTcpKeyReport {
   expectedCount: number;
   foundCount: number;
-  found: Record<string, { foundAs: string; value: unknown }>;
+  found: Record<
+    string,
+    { foundAs: string; write: string; viaAlias: boolean; value: unknown }
+  >;
   missing: string[];
   availableKeyCount: number;
   availableKeys: string[];
