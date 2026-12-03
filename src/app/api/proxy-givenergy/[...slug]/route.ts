@@ -1,7 +1,7 @@
 
 import { type NextRequest, NextResponse } from 'next/server';
 import { usageStore } from '@/lib/api-usage-store';
-import { classifyEndpoint } from '@/lib/api-usage-core';
+import { classifyEndpoint, isReadOnlyCall } from '@/lib/api-usage-core';
 
 const GIVENERGY_API_TARGET_BASE = 'https://api.givenergy.cloud/v1';
 
@@ -58,6 +58,30 @@ async function handleGivEnergyResponse(apiResponse: Response, targetUrl: string)
   }
 }
 
+/**
+ * Refuse a read once the monthly allowance is spent.
+ *
+ * This is the enforcement point. The browser's own guard can be side-stepped
+ * by another tab, another device or a fresh profile, but every cloud call
+ * passes through here, and the tally is shared. Commands are exempt on
+ * purpose; see `isReadOnlyCall`.
+ */
+async function allowanceRefusal(slugPath: string, method: string): Promise<NextResponse | null> {
+  if (!isReadOnlyCall(slugPath, method)) return null;
+
+  const usage = await usageStore.snapshot();
+  if (!usage.exhausted) return null;
+
+  return NextResponse.json(
+    {
+      error: `Monthly GivEnergy API allowance used up (${usage.total.toLocaleString()} of ${usage.budget.toLocaleString()} calls). Reads are paused until the counter resets or the allowance is raised in Settings; commands still work.`,
+      budget: usage.budget,
+      total: usage.total,
+    },
+    { status: 429, headers: { 'Cache-Control': 'no-store' } }
+  );
+}
+
 export async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ slug: string[] }> }
@@ -74,6 +98,9 @@ export async function GET(
   if (!authToken) {
     return NextResponse.json({ error: 'Authorization header missing' }, { status: 401 });
   }
+
+  const refusal = await allowanceRefusal(slugPath, request.method);
+  if (refusal) return refusal;
 
   try {
     const apiResponse = await fetch(targetUrl, {
@@ -107,6 +134,9 @@ export async function POST(
   if (!authToken) {
     return NextResponse.json({ error: 'Authorization header missing' }, { status: 401 });
   }
+
+  const refusal = await allowanceRefusal(slugPath, request.method);
+  if (refusal) return refusal;
 
   const contentType = request.headers.get('Content-Type');
   let requestBody: any = null;

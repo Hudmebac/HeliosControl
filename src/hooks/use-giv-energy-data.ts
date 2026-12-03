@@ -9,6 +9,7 @@ import { useApiKey } from "@/hooks/use-api-key";
 import { appEventBus, REFRESH_DASHBOARD_EVENT, DATA_FETCH_COMPLETED_EVENT } from "@/lib/event-bus";
 import { ApiBudgetExceededError } from "@/lib/api-cache";
 import { isBudgetExhausted, suggestedRefreshIntervalSec } from "@/lib/api-usage";
+import { useApiUsage } from "@/hooks/use-api-usage";
 import {
   getCommandCentreSnapshot,
   CommandCentreError,
@@ -35,6 +36,10 @@ export function useGivEnergyData(apiKey: string | null) {
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [stale, setStale] = useState<StaleReading | null>(null);
+  // Distinct from `error`: the allowance being spent is a known state the
+  // dashboard explains, not a failure it reports.
+  const [allowanceSpent, setAllowanceSpent] = useState(false);
+  const { usage: apiUsage } = useApiUsage();
   const { toast } = useToast();
   const { refreshInterval, isSettingsLoaded } = useAppSettings();
   const { inverterSerial, evChargerId, batteryNominalCapacityKWh, isLoadingApiKey } = useApiKey();
@@ -72,6 +77,7 @@ export function useGivEnergyData(apiKey: string | null) {
             { force: isManualRefresh }
           );
       setData(newData);
+      setAllowanceSpent(false);
 
       // A stale reading still comes back as data; say so rather than passing it
       // off as a fresh one.
@@ -104,8 +110,9 @@ export function useGivEnergyData(apiKey: string | null) {
       }
     } catch (e: unknown) {
       let errorMessage = "An unexpected error occurred while fetching data. Please check your API key, network connection, and ensure your GivEnergy devices are online.";
-      if (e instanceof ApiBudgetExceededError) {
-        errorMessage = e.message;
+      const budgetSpent = e instanceof ApiBudgetExceededError;
+      if (budgetSpent) {
+        errorMessage = (e as Error).message;
       } else if (e instanceof CommandCentreError) {
         errorMessage = `${e.message} You can switch back to the cloud API in Settings.`;
       } else if (e instanceof Error) {
@@ -115,6 +122,7 @@ export function useGivEnergyData(apiKey: string | null) {
       }
       console.error("Error in useGivEnergyData runCycle:", e);
       setError(errorMessage);
+      setAllowanceSpent(budgetSpent);
       if (viaCommandCentre) {
         // The service could not be asked, so what is still on screen is the
         // last reading we managed to fetch. Say that instead of going blank.
@@ -239,7 +247,7 @@ export function useGivEnergyData(apiKey: string | null) {
       document.removeEventListener('visibilitychange', onVisibilityChange);
       appEventBus.off(REFRESH_DASHBOARD_EVENT, manual);
     };
-  }, [apiKey, isLoadingApiKey, inverterSerial, evChargerId, batteryNominalCapacityKWh, fromCommandCentre, refreshInterval, isSettingsLoaded, runCycle]);
+  }, [apiKey, isLoadingApiKey, inverterSerial, evChargerId, batteryNominalCapacityKWh, fromCommandCentre, refreshInterval, isSettingsLoaded, runCycle, apiUsage.exhausted]);
 
   const refetch = useCallback(() => {
     if (manualRefreshRef.current) {
@@ -249,5 +257,5 @@ export function useGivEnergyData(apiKey: string | null) {
     }
   }, []);
 
-  return { data, isLoading, error, refetch, stale };
+  return { data, isLoading, error, refetch, stale, allowanceSpent };
 }

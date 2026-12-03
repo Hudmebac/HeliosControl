@@ -22,7 +22,7 @@ import type {
   EnergyFlowApiResponse,
   EnergyFlowTypeID,
 } from "@/lib/types";
-import { cachedFetch } from "@/lib/api-cache";
+import { cachedFetch, ApiBudgetExceededError } from "@/lib/api-cache";
 import { format, parseISO } from 'date-fns';
 
 
@@ -88,6 +88,13 @@ export async function _fetchGivEnergyAPI<T>(
         if (!response.ok) {
           if (suppress?.includes(response.status)) {
             return {} as T;
+          }
+
+          // The proxy refuses reads once the monthly allowance is spent. That
+          // is the allowance being spent, not a GivEnergy API failure, and the
+          // dashboard has its own state for it.
+          if (response.status === 429) {
+            throw new ApiBudgetExceededError();
           }
 
           let errorBody: any = {};

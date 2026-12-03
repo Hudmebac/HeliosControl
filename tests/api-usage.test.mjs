@@ -27,8 +27,10 @@ async function transpile(dir, name) {
   const { outputText } = ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
   });
-  // A relative, extensionless import is not resolvable once it is a .mjs file.
-  const patched = outputText.replace(/from ['"]\.\/([\w-]+)['"]/g, 'from "./$1.mjs"');
+  // Extensionless imports (relative or aliased) need one once they are .mjs files.
+  const patched = outputText
+    .replace(/from ['"]@\/lib\/([\w-]+)['"]/g, 'from "./$1.mjs"')
+    .replace(/from ['"]\.\/([\w-]+)['"]/g, 'from "./$1.mjs"');
   const target = path.join(dir, `${name}.mjs`);
   await fs.writeFile(target, patched);
   return target;
@@ -41,9 +43,11 @@ function loadModules() {
       const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'helios-usage-'));
       const core = await transpile(dir, 'api-usage-core');
       const store = await transpile(dir, 'api-usage-store');
+      const sameOrigin = await transpile(dir, 'same-origin');
       return {
         core: await import(pathToFileURL(core).href),
         store: await import(pathToFileURL(store).href),
+        sameOrigin: await import(pathToFileURL(sameOrigin).href),
       };
     })();
   }
@@ -146,6 +150,70 @@ test('a reset clears the counters but not the allowance', async () => {
   const snapshot = await tally.reset();
   assert.equal(snapshot.total, 0);
   assert.equal(snapshot.budget, 5_000);
+});
+
+test('the allowance blocks reads but never commands', async () => {
+  const { core } = await loadModules();
+
+  assert.equal(core.isReadOnlyCall('inverter/SA1/system-data/latest', 'GET'), true);
+  assert.equal(core.isReadOnlyCall('ev-charger/abc/status', 'GET'), true);
+  // Energy flows are a POST, but they are a read.
+  assert.equal(core.isReadOnlyCall('inverter/SA1/energy-flows', 'POST'), true);
+
+  // Being unable to stop a charge to save allowance would be the wrong trade.
+  assert.equal(core.isReadOnlyCall('inverter/SA1/presets/1', 'POST'), false);
+  assert.equal(core.isReadOnlyCall('inverter/SA1/settings/24/write', 'POST'), false);
+  assert.equal(core.isReadOnlyCall('ev-charger/abc/commands/charge-now', 'POST'), false);
+});
+
+const USAGE_URL = 'http://helios.local/api/api-usage';
+
+function usagePost(headers) {
+  return new Request(USAGE_URL, { method: 'POST', headers });
+}
+
+/** Node's Request carries no Host header outside a server, so the Origin
+ *  fallback is exercised with the headers a real server would see. */
+function usagePostWithHost(entries) {
+  return { headers: new Headers(entries) };
+}
+
+test('the usage endpoint only accepts writes from this app', async () => {
+  const { sameOrigin } = await loadModules();
+  const check = sameOrigin.isSameOriginRequest;
+
+  assert.equal(check(usagePost({ 'sec-fetch-site': 'same-origin' })), true);
+  assert.equal(check(usagePost({ 'sec-fetch-site': 'same-site' })), false);
+  assert.equal(check(usagePost({ 'sec-fetch-site': 'cross-site' })), false);
+  // 'none' means the user navigated there directly; never a same-origin write.
+  assert.equal(check(usagePost({ 'sec-fetch-site': 'none' })), false);
+
+  // Browsers without fetch metadata: Origin must match Host.
+  assert.equal(
+    check(usagePostWithHost({ origin: 'http://helios.local', host: 'helios.local' })),
+    true
+  );
+  assert.equal(
+    check(usagePostWithHost({ origin: 'https://evil.example', host: 'helios.local' })),
+    false
+  );
+  // Different port is a different origin.
+  assert.equal(
+    check(usagePostWithHost({ origin: 'http://helios.local:8080', host: 'helios.local' })),
+    false
+  );
+  // No Origin at all: a form or a non-browser client. Refuse.
+  assert.equal(check(usagePostWithHost({ host: 'helios.local' })), false);
+  assert.equal(check(usagePost({})), false);
+  assert.equal(
+    check(usagePostWithHost({ origin: 'not a url', host: 'helios.local' })),
+    false
+  );
+  // Sec-Fetch-Site wins over a mismatched Origin: the browser is authoritative.
+  assert.equal(
+    check(usagePostWithHost({ 'sec-fetch-site': 'cross-site', origin: 'http://helios.local', host: 'helios.local' })),
+    false
+  );
 });
 
 test('endpoints are grouped the way Settings reports them', async () => {

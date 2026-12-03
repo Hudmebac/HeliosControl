@@ -50,8 +50,15 @@ let polling = false;
 
 function adopt(next: ApiUsageSnapshot): void {
   if (!next || typeof next.total !== "number") return;
+  // Only wake the UI when something visible changed: this is polled, and the
+  // dashboard subscribes to it.
+  const changed =
+    snapshot.total !== next.total ||
+    snapshot.budget !== next.budget ||
+    snapshot.month !== next.month ||
+    snapshot.day !== next.day;
   snapshot = next;
-  listeners.forEach((listener) => listener());
+  if (changed) listeners.forEach((listener) => listener());
 }
 
 async function doRefresh(): Promise<void> {

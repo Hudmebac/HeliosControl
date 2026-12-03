@@ -113,15 +113,29 @@ export function clampBudget(value: number): number {
  * Settings, and derived from the path so the proxy route can count a call
  * without the browser having to tell it what kind it was.
  */
-export function classifyEndpoint(endpoint: string, method: string = 'GET'): ApiCallGroup {
-  const verb = method.toUpperCase();
+/** The proxy forwards the slug without its leading slash ("account"). */
+function pathOf(endpoint: string): string {
   const raw = endpoint.split('?')[0];
-  // The proxy forwards the slug without its leading slash ("account").
-  const path = raw.startsWith('/') ? raw : `/${raw}`;
-  const isRead =
-    verb === 'GET' || verb === 'HEAD' || (verb === 'POST' && /\/energy-flows$/.test(path));
+  return raw.startsWith('/') ? raw : `/${raw}`;
+}
 
-  if (!isRead) return 'commands';
+/**
+ * True for anything that only reads data: GETs, and the energy-flows POST,
+ * which is a query despite its verb.
+ *
+ * This is what the allowance applies to. Commands are never blocked for want
+ * of a call: being unable to stop a charge to save allowance is the wrong
+ * trade.
+ */
+export function isReadOnlyCall(endpoint: string, method: string = 'GET'): boolean {
+  const verb = method.toUpperCase();
+  const path = pathOf(endpoint);
+  return verb === 'GET' || verb === 'HEAD' || (verb === 'POST' && /\/energy-flows$/.test(path));
+}
+
+export function classifyEndpoint(endpoint: string, method: string = 'GET'): ApiCallGroup {
+  const path = pathOf(endpoint);
+  if (!isReadOnlyCall(endpoint, method)) return 'commands';
   if (/^\/communication-device(\/|$)/.test(path) || /^\/ev-charger$/.test(path)) return 'devices';
   if (/^\/account$/.test(path)) return 'account';
   if (/\/energy-flows$/.test(path) || /charging-sessions/.test(path)) return 'history';

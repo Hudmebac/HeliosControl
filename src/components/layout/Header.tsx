@@ -12,7 +12,7 @@ import {
   SheetTrigger,
 } from "@/components/ui/sheet";
 import { SettingsSheetContent } from "@/components/settings/SettingsSheetContent";
-import { appEventBus, REFRESH_DASHBOARD_EVENT, DATA_FETCH_COMPLETED_EVENT } from "@/lib/event-bus";
+import { appEventBus, REFRESH_DASHBOARD_EVENT, DATA_FETCH_COMPLETED_EVENT, OPEN_SETTINGS_EVENT } from "@/lib/event-bus";
 import { useApiKey } from "@/hooks/use-api-key";
 import { useAppSettings } from "@/hooks/use-app-settings";
 import { useState, useEffect } from "react";
@@ -20,6 +20,14 @@ export function Header() {
   const { apiKey } = useApiKey();
   const { refreshInterval, isSettingsLoaded } = useAppSettings();
   const [isManualRefreshing, setIsManualRefreshing] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+
+  // The dashboard's allowance-used-up state sends the user here to raise it.
+  useEffect(() => {
+    const open = () => setSettingsOpen(true);
+    appEventBus.on(OPEN_SETTINGS_EVENT, open);
+    return () => appEventBus.off(OPEN_SETTINGS_EVENT, open);
+  }, []);
   
   const handleRefresh = () => {
     if (!apiKey || isManualRefreshing) return;
@@ -76,7 +84,7 @@ export function Header() {
           </Button>
           {/* End Support Link */}
 
-          <Sheet>
+          <Sheet open={settingsOpen} onOpenChange={setSettingsOpen}>
             <SheetTrigger asChild>
               <Button variant="ghost" size="icon" aria-label="Open application settings">
                 <Settings className="h-5 w-5" />

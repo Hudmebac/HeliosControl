@@ -4,7 +4,8 @@ import * as React from "react";
 import { DashboardCard } from "./DashboardCard";
 import { EnergyFlowVisual } from "./EnergyFlowVisual";
 import { useGivEnergyData } from "@/hooks/use-giv-energy-data";
-import { Home, Sun, BatteryCharging, Zap, Bolt, AlertTriangle, BatteryFull, BatteryMedium, BatteryLow, BatteryWarning, PowerOff, Power, PlugZap, Loader2, Lightbulb, PackageOpen, Flame } from "lucide-react";
+import { Home, Sun, BatteryCharging, Zap, Bolt, AlertTriangle, BatteryFull, BatteryMedium, BatteryLow, BatteryWarning, PowerOff, Power, PlugZap, Loader2, Lightbulb, PackageOpen, Flame, Gauge } from "lucide-react";
+import { appEventBus, OPEN_SETTINGS_EVENT } from "@/lib/event-bus";
 import type { BatteryStatus, Metric, RealTimeData, EVChargerStatus as EVChargerStatusType, DailyEnergyTotals } from "@/lib/types";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
@@ -415,9 +416,48 @@ function getEVChargerCardDetails(
 }
     
 
+/**
+ * The monthly allowance running out is a known state, not a failure: reads are
+ * paused, commands still work, and it clears itself as soon as the counter
+ * allows reads again.
+ */
+function AllowanceSpentNotice({
+  lastReadingAt,
+  onOpenSettings,
+}: {
+  lastReadingAt?: number;
+  onOpenSettings: () => void;
+}) {
+  return (
+    <Alert className="border-amber-500/50 bg-amber-50 text-amber-900 dark:bg-amber-950/30 dark:text-amber-200 [&>svg]:text-amber-600">
+      <Gauge className="h-4 w-4" />
+      <AlertTitle>Monthly API allowance used up</AlertTitle>
+      <AlertDescription>
+        {lastReadingAt
+          ? `Live readings are paused, so the numbers shown are from ${new Date(lastReadingAt).toLocaleTimeString()}.`
+          : "Live readings are paused until the allowance resets next month."}
+        {" "}
+        Charging and EV commands still work.
+        <Button variant="link" className="h-auto p-0 ml-1 align-baseline" onClick={onOpenSettings}>
+          Open Settings
+        </Button>
+      </AlertDescription>
+    </Alert>
+  );
+}
+
 export function DashboardGrid({ apiKey }: DashboardGridProps) {
   // Device identifiers come from the shared store, so a refresh is three calls.
-  const { data, isLoading, error, refetch, stale } = useGivEnergyData(apiKey);
+  const { data, isLoading, error, refetch, stale, allowanceSpent } = useGivEnergyData(apiKey);
+  const openSettings = () => appEventBus.emit(OPEN_SETTINGS_EVENT);
+
+  if (allowanceSpent && !data) {
+    return (
+      <div className="max-w-lg mx-auto py-10">
+        <AllowanceSpentNotice onOpenSettings={openSettings} />
+      </div>
+    );
+  }
 
   if (error && !data) {
     return (
@@ -512,6 +552,11 @@ export function DashboardGrid({ apiKey }: DashboardGridProps) {
               {stale.cause ? ` (${stale.cause})` : ""}
             </AlertDescription>
           </Alert>
+        </div>
+      )}
+      {allowanceSpent && (
+        <div className="md:col-span-3">
+          <AllowanceSpentNotice lastReadingAt={data.timestamp} onOpenSettings={openSettings} />
         </div>
       )}
       <div className="md:col-span-2 space-y-4 flex flex-col">
