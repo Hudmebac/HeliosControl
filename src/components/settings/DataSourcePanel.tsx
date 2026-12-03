@@ -81,97 +81,95 @@ export function DataSourcePanel() {
         <p className="text-xs text-muted-foreground">
           {dataSource.kind === "command-centre"
             ? "Reads your inverter on the home network. Uses no GivEnergy API calls, so it is not limited by the monthly allowance."
-            : "Every refresh costs API calls against your monthly allowance. Use this when Command Centre is unavailable."}
+            : dataSource.baseUrl.trim()
+              ? "Every refresh costs API calls against your monthly allowance. If the allowance is spent, or GivEnergy throttles the app, reads switch to the Command Centre address below."
+              : "Every refresh costs API calls against your monthly allowance. Add a Command Centre address below and it also becomes the fallback used when the allowance is spent or GivEnergy throttles us."}
         </p>
       </div>
 
-      {dataSource.kind === "command-centre" && (
-        <>
-          <Separator />
+      <Separator />
 
-          <div className="space-y-2">
-            <Label htmlFor="cc-url" className="flex items-center text-sm font-medium">
-              <Server className="mr-2 h-4 w-4 text-muted-foreground" />
-              Command Centre address
-            </Label>
-            <Input
-              id="cc-url"
-              placeholder="http://192.168.1.10:8080"
-              value={dataSource.baseUrl}
-              onChange={(event) => {
-                setTestResult(null);
-                setDataSource({ baseUrl: event.target.value });
-              }}
-              autoComplete="off"
-              spellCheck={false}
-            />
-            <p className="text-xs text-muted-foreground">
-              At home this is the PC&apos;s LAN address. Away from home use the tunnel address instead.
-            </p>
-          </div>
+      <div className="space-y-2">
+        <Label htmlFor="cc-url" className="flex items-center text-sm font-medium">
+          <Server className="mr-2 h-4 w-4 text-muted-foreground" />
+          Command Centre address
+        </Label>
+        <Input
+          id="cc-url"
+          placeholder="http://192.168.1.10:8080"
+          value={dataSource.baseUrl}
+          onChange={(event) => {
+            setTestResult(null);
+            setDataSource({ baseUrl: event.target.value });
+          }}
+          autoComplete="off"
+          spellCheck={false}
+        />
+        <p className="text-xs text-muted-foreground">
+          At home this is the PC&apos;s LAN address. Away from home use the tunnel address instead.
+        </p>
+      </div>
 
-          <div className="space-y-2">
-            <Label htmlFor="cc-token" className="text-sm font-medium">
-              Access token
-            </Label>
-            <Input
-              id="cc-token"
-              type="password"
-              placeholder="Token shown by Command Centre"
-              value={dataSource.token}
-              onChange={(event) => {
-                setTestResult(null);
-                setDataSource({ token: event.target.value });
-              }}
-              autoComplete="off"
-            />
-            <p className="text-xs text-muted-foreground">
-              Stored in this browser only. It protects the service from unauthorised access.
-            </p>
-          </div>
+      <div className="space-y-2">
+        <Label htmlFor="cc-token" className="text-sm font-medium">
+          Access token
+        </Label>
+        <Input
+          id="cc-token"
+          type="password"
+          placeholder="Token shown by Command Centre"
+          value={dataSource.token}
+          onChange={(event) => {
+            setTestResult(null);
+            setDataSource({ token: event.target.value });
+          }}
+          autoComplete="off"
+        />
+        <p className="text-xs text-muted-foreground">
+          Stored in this browser only. It protects the service from unauthorised access.
+        </p>
+      </div>
 
-          <Button
-            type="button"
-            variant="outline"
-            className="w-full"
-            disabled={isTesting || !dataSource.baseUrl.trim()}
-            onClick={handleTest}
-          >
-            {isTesting ? (
-              <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-            ) : (
-              <CheckCircle2 className="mr-2 h-4 w-4" />
-            )}
-            Test connection
-          </Button>
+      <Button
+        type="button"
+        variant="outline"
+        className="w-full"
+        disabled={isTesting || !dataSource.baseUrl.trim()}
+        onClick={handleTest}
+      >
+        {isTesting ? (
+          <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+        ) : (
+          <CheckCircle2 className="mr-2 h-4 w-4" />
+        )}
+        Test connection
+      </Button>
 
-          {testResult && (
-            <p
-              className={`flex items-start gap-2 text-xs ${
-                testResult.ok ? "text-green-600" : "text-destructive"
-              }`}
-            >
-              {testResult.ok ? (
-                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
-              ) : (
-                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-              )}
-              <span className="break-words">{testResult.message}</span>
-            </p>
+      {testResult && (
+        <p
+          className={`flex items-start gap-2 text-xs ${
+            testResult.ok ? "text-green-600" : "text-destructive"
+          }`}
+        >
+          {testResult.ok ? (
+            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+          ) : (
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
           )}
-
-          <div className="rounded-md bg-muted/50 p-3 text-xs text-muted-foreground space-y-1">
-            <p>
-              Command Centre must allow requests from this app&apos;s address (CORS). If the test
-              fails from a browser but works on the PC, that is usually the cause.
-            </p>
-            <p>
-              If the service is unreachable the dashboard will report it rather than silently
-              switching to the cloud API and spending your allowance.
-            </p>
-          </div>
-        </>
+          <span className="break-words">{testResult.message}</span>
+        </p>
       )}
+
+      <div className="rounded-md bg-muted/50 p-3 text-xs text-muted-foreground space-y-1">
+        <p>
+          Command Centre must allow requests from this app&apos;s address (CORS). If the test
+          fails from a browser but works on the PC, that is usually the cause.
+        </p>
+        <p>
+          If the service is unreachable the dashboard will report it rather than silently
+          switching to the cloud API and spending your allowance.
+        </p>
+      </div>
     </div>
   );
 }

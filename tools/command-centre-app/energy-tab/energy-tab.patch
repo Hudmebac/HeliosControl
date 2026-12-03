@@ -1,4 +1,4 @@
-From a13b0f416a3448bb1ce274925990ba420dc4839c Mon Sep 17 00:00:00 2001
+From e0c050705e388889c033998f5e4ce52ea4bea37c Mon Sep 17 00:00:00 2001
 From: heliosheggie <heliosheggie@gmail.com>
 Date: Thu, 3 Dec 2026 20:49:48 +0000
 Subject: [PATCH] feat(energy): add the Energy side tab and the local energy
@@ -12,13 +12,12 @@ the dashboard can show live data without spending GivEnergy cloud calls. The
 renderer gets a sidebar entry that embeds the service's own status page in a
 webview, the same way web-managed devices are already shown.
 
-Two things are deliberately tight, because the numbers are the point. Simulation
-is opt-in: with no inverter configured the service does not start, and when it
-does run in mock mode every reading carries mock: true so the page and Helios
-Control both have to say "simulated" rather than showing invented numbers as
-live. The bearer token lives in the OS secret store with the app's other
-credentials, never in a text file, and reaches the tab over IPC so there is
-nothing to paste.
+Helios Control retrieves real readings from this service, so the app never
+serves the simulated source: with no inverter configured - or with mode set to
+mock - the service does not start and the tab says so. `--mock` remains for a
+standalone dry run, and those readings carry mock: true so no client can present
+them as live. The bearer token lives in the OS secret store with the app's other
+credentials and reaches the tab over IPC, so there is nothing to paste.
 
 energy-server is .mjs because the main process is CommonJS and a typeless .js
 file with ES module syntax warns on every boot.
@@ -29,13 +28,13 @@ Co-Authored-By: Codebuff <noreply@codebuff.com>
  src/main/energy-server.mjs      | 895 ++++++++++++++++++++++++++++++++
  src/main/energy-view.html       | 378 ++++++++++++++
  src/main/ipc.js                 |   8 +
- src/main/main.js                |  84 +++
+ src/main/main.js                |  83 +++
  src/main/preload.js             |   3 +
  src/renderer/index.html         |   1 +
  src/renderer/js/api.js          |   3 +
  src/renderer/js/app.js          |   3 +
  src/renderer/js/views/energy.js |  78 +++
- 9 files changed, 1453 insertions(+)
+ 9 files changed, 1452 insertions(+)
  create mode 100644 src/main/energy-server.mjs
  create mode 100644 src/main/energy-view.html
  create mode 100644 src/renderer/js/views/energy.js
@@ -1345,7 +1344,7 @@ index 5662b13..233c139 100644
  
    expose('helios:app:confirm:create', guard('app.read', async (payload) => {
 diff --git a/src/main/main.js b/src/main/main.js
-index f462a83..b21017d 100644
+index f462a83..c43b427 100644
 --- a/src/main/main.js
 +++ b/src/main/main.js
 @@ -43,6 +43,7 @@ const isDev = process.argv.includes('--dev');
@@ -1356,7 +1355,7 @@ index f462a83..b21017d 100644
  
  function log(message) {
    if (isDev || isSmoke) process.stdout.write(`[helios] ${message}\n`);
-@@ -281,6 +282,80 @@ function installGlobalSecurity() {
+@@ -281,6 +282,79 @@ function installGlobalSecurity() {
    });
  }
  
@@ -1379,12 +1378,11 @@ index f462a83..b21017d 100644
 + */
 +async function startEnergy(container) {
 +  const configured = container.store.get().settings.energy || {};
-+  const simulated = configured.mode === 'mock';
 +
-+  // Simulation is opt-in. Without an inverter and without an explicit mock mode
-+  // there is nothing real to show, and a tab of invented numbers is worse than
-+  // no tab at all, so the service does not start.
-+  if (!simulated && !configured.inverterHost && !configured.givtcpUrl) {
++  // Helios Control reads real readings from this service, so the app never
++  // serves the simulated source: without an inverter there is no service and
++  // the tab says so. `--mock` stays available on the CLI for a standalone test.
++  if (configured.mode === 'mock' || (!configured.inverterHost && !configured.givtcpUrl)) {
 +    log('energy service not started: set settings.energy.inverterHost or givtcpUrl');
 +    return null;
 +  }
@@ -1406,7 +1404,7 @@ index f462a83..b21017d 100644
 +      log: { warn: log, log },
 +    });
 +    container.energy = service; // the IPC layer hands this to the Energy tab
-+    log(`energy service on ${service.url}${service.mock ? ' (simulated data)' : ''}`);
++    log(`energy service on ${service.url}`);
 +    return service;
 +  } catch (error) {
 +    log(`energy service did not start: ${error.message}`);
@@ -1437,7 +1435,7 @@ index f462a83..b21017d 100644
  if (!app.requestSingleInstanceLock() && !isSmoke) {
    app.quit();
  } else {
-@@ -304,6 +379,7 @@ if (!app.requestSingleInstanceLock() && !isSmoke) {
+@@ -304,6 +378,7 @@ if (!app.requestSingleInstanceLock() && !isSmoke) {
          return;
        }
        if (isDev) window.webContents.openDevTools({ mode: 'detach' });
@@ -1445,7 +1443,7 @@ index f462a83..b21017d 100644
      } catch (error) {
        process.stderr.write(`[helios] boot failed: ${error.stack || error.message}\n`);
        app.exit(1);
-@@ -324,6 +400,14 @@ if (!app.requestSingleInstanceLock() && !isSmoke) {
+@@ -324,6 +399,14 @@ if (!app.requestSingleInstanceLock() && !isSmoke) {
        services.mqtt.closeAll();
        services.alexaAccount.stop();
      }

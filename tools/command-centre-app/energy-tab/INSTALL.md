@@ -41,11 +41,11 @@ If `git am` complains about identity, set it once:
 
 - With no inverter configured the service **does not start**, and the tab says
   so. There is no fallback to invented numbers.
-- Simulation runs only if you ask for it: `"mode": "mock"` in `settings.energy`
-  (or `node src/main/energy-server.mjs --mock` for a standalone dry run).
-- When it is on, every reading carries `mock: true`, the page shows a red
-  **Simulated** pill and a banner that will not go away, and Helios Control
-  shows a "Simulated data" alert above the dashboard.
+- The app never serves simulated data: `"mode": "mock"` is ignored, so Helios
+  Control always retrieves real readings from this service.
+- `node src/main/energy-server.mjs --mock` still exists as a standalone dry run.
+  Its readings carry `mock: true`, so the page shows a red **Simulated** pill and
+  Helios Control shows a "Simulated data" alert rather than believing them.
 
 ## Where the token lives
 
