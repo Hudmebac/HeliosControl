@@ -6,9 +6,12 @@ show live data at home or away without spending GivEnergy API calls.
 | File | What it is |
 | --- | --- |
 | `energy-server.js` | The service. No required dependencies. |
+| `energy-view.html` | The status page served at `/view`. |
 | `energy-server.test.mjs` | Self-test: runs the service and drives it with Helios Control's real client. |
 
-Copy `energy-server.js` into `src/main/`. It implements
+Copy `energy-server.js` **and** `energy-view.html` into `src/main/` — the service
+reads the page from disk next to itself, and answers with a clear 500 if it is
+missing. It implements
 `docs/command-centre-contract.md` from the Helios Control repo.
 
 ## Try it now, without an inverter
@@ -21,6 +24,32 @@ It prints a URL and a token. Paste both into Helios Control → Settings → Dat
 Source → Command Centre, then **Test connection**. Mock data is simulated but
 moves like a real house: solar follows daylight, the battery absorbs the surplus
 and the grid takes the remainder.
+
+## The view
+
+`GET /view` serves a self-contained status page: home, solar, grid and battery
+power, today's totals, and the service's own health (source, age of the reading,
+last error). It refreshes every 5 s, pauses while hidden, and shows a banner over
+the last reading when the reading goes stale rather than blanking.
+
+Open it in any browser on the PC or phone:
+
+```
+http://192.168.1.10:8484/view?token=<token>
+```
+
+The page stores the token and strips it from the address bar, so reloading does
+not need it again. For the Command Centre side tab, point a `BrowserView` at that
+URL — no node integration, and no CSP changes to the renderer:
+
+```js
+const view = new BrowserView({
+  webPreferences: { contextIsolation: true, sandbox: true },
+});
+mainWindow.setBrowserView(view);
+view.setBounds({ x: 0, y: 0, width: 340, height: 620 });
+view.webContents.loadURL(`${energy.url}/view?token=${encodeURIComponent(energy.token)}`);
+```
 
 ## Wire it into Command Centre
 
@@ -118,6 +147,7 @@ default `['*']`) once you are not debugging.
 | --- | --- |
 | `GET /api/health` | Cheap. Source, serial/model, plus `status`, `stale`, `ageSeconds` and `lastError`. Never reads the inverter. |
 | `GET /api/snapshot` | The live reading, from the warm cache. **503 once it is older than `staleAfterSeconds`.** |
+| `GET /view` | The status page. No auth: it contains no reading and no token. |
 | `GET /` | Service name and version, no auth. |
 
 All `/api/*` routes need `Authorization: Bearer <token>`, answer `OPTIONS`

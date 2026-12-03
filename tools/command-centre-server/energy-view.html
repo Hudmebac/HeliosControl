@@ -1,0 +1,367 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Helios Energy</title>
+<style>
+  :root {
+    --bg: #0b1015;
+    --card: #131b23;
+    --line: #1f2a35;
+    --text: #e7eef5;
+    --muted: #8ea0b2;
+    --ok: #35c9a5;
+    --warn: #f5a524;
+    --bad: #f2695c;
+    --home: #4ea8ff;
+    --solar: #f5c451;
+    --grid: #b07cff;
+    --battery: #35c9a5;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.45 "Segoe UI", system-ui, -apple-system, sans-serif;
+  }
+  main { padding: 16px; max-width: 960px; margin: 0 auto; }
+
+  .bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
+  .bar h1 { font-size: 16px; font-weight: 600; margin: 0; letter-spacing: .2px; }
+  .bar .right { margin-left: auto; }
+
+  .pill {
+    font-size: 11px; font-weight: 600; letter-spacing: .4px; text-transform: uppercase;
+    padding: 3px 9px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted);
+  }
+  .pill.ok { color: var(--ok); border-color: #1d4a3f; background: #10241f; }
+  .pill.warn { color: var(--warn); border-color: #4a3a1d; background: #241f10; }
+  .pill.bad { color: var(--bad); border-color: #4a211d; background: #241312; }
+
+  .muted { color: var(--muted); font-size: 12px; }
+
+  .banner {
+    margin: 0 0 14px; padding: 10px 12px; border-radius: 10px; font-size: 12.5px;
+    border: 1px solid #4a3a1d; background: #241f10; color: #f2d49b;
+  }
+
+  .cards { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+  .card {
+    background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+    padding: 12px 14px; margin: 0 0 12px;
+  }
+  .cards .card { margin: 0; }
+  .card h2 {
+    margin: 0 0 8px; font-size: 11px; font-weight: 600; letter-spacing: .6px;
+    text-transform: uppercase; color: var(--muted);
+  }
+  .value { margin: 0; font-size: 26px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .value small { font-size: 13px; font-weight: 500; color: var(--muted); margin-left: 4px; }
+  .value.home { color: var(--home); }
+  .value.solar { color: var(--solar); }
+  .value.grid { color: var(--grid); }
+  .value.battery { color: var(--battery); }
+
+  .bar-track { height: 6px; border-radius: 999px; background: #0a0f14; border: 1px solid var(--line); margin: 8px 0 6px; overflow: hidden; }
+  .bar-fill { display: block; height: 100%; background: var(--battery); width: 0; }
+
+  .totals { display: grid; gap: 8px 16px; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); margin: 0; }
+  .totals div { display: flex; flex-direction: column; gap: 2px; }
+  .totals dt { font-size: 11px; color: var(--muted); }
+  .totals dd { margin: 0; font-size: 15px; font-variant-numeric: tabular-nums; }
+
+  .setup {
+    max-width: 420px; margin: 40px auto; padding: 18px; background: var(--card);
+    border: 1px solid var(--line); border-radius: 12px;
+  }
+  .setup h2 { margin: 0 0 6px; font-size: 15px; }
+  .setup form { display: flex; gap: 8px; margin: 12px 0 8px; }
+  .setup input {
+    flex: 1; min-width: 0; padding: 8px 10px; border-radius: 8px; color: var(--text);
+    background: #0a0f14; border: 1px solid var(--line); font: inherit;
+  }
+  .setup button {
+    padding: 8px 14px; border-radius: 8px; border: 1px solid #1d4a3f; cursor: pointer;
+    background: #10241f; color: var(--ok); font: inherit; font-weight: 600;
+  }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <header class="bar">
+    <h1>Helios Energy</h1>
+    <span id="status" class="pill">Connecting</span>
+    <span id="source" class="muted"></span>
+    <span id="age" class="muted right"></span>
+  </header>
+
+  <p id="banner" class="banner" hidden></p>
+
+  <section class="cards" id="cards" hidden>
+    <article class="card">
+      <h2>Home</h2>
+      <p class="value home"><span id="home">--</span><small>kW</small></p>
+      <p class="muted" id="home-sub">&nbsp;</p>
+    </article>
+    <article class="card">
+      <h2>Solar</h2>
+      <p class="value solar"><span id="solar">--</span><small>kW</small></p>
+      <p class="muted" id="solar-sub">&nbsp;</p>
+    </article>
+    <article class="card">
+      <h2>Grid</h2>
+      <p class="value grid"><span id="grid">--</span><small>kW</small></p>
+      <p class="muted" id="grid-sub">&nbsp;</p>
+    </article>
+    <article class="card">
+      <h2>Battery</h2>
+      <p class="value battery"><span id="battery">--</span><small>%</small></p>
+      <div class="bar-track"><span class="bar-fill" id="battery-bar"></span></div>
+      <p class="muted" id="battery-sub">&nbsp;</p>
+    </article>
+  </section>
+
+  <section class="card" id="today-card" hidden>
+    <h2>Today</h2>
+    <dl class="totals">
+      <div><dt>Solar</dt><dd id="t-solar">--</dd></div>
+      <div><dt>Grid import</dt><dd id="t-import">--</dd></div>
+      <div><dt>Grid export</dt><dd id="t-export">--</dd></div>
+      <div><dt>Battery charge</dt><dd id="t-charge">--</dd></div>
+      <div><dt>Battery discharge</dt><dd id="t-discharge">--</dd></div>
+      <div><dt>Consumption</dt><dd id="t-consumption">--</dd></div>
+    </dl>
+  </section>
+
+  <section class="card" id="error-card" hidden>
+    <h2>Last error</h2>
+    <p class="muted" id="error-text"></p>
+  </section>
+</main>
+
+<section class="setup" id="setup" hidden>
+  <h2>Connect this view</h2>
+  <p class="muted">Paste the token the energy service printed. It stays in this browser only.</p>
+  <form id="token-form">
+    <input id="token-input" type="password" autocomplete="off" spellcheck="false" placeholder="Service token">
+    <button type="submit">Save</button>
+  </form>
+  <p class="muted">Tip: load <code>/view?token=…</code> once — the page remembers it and clears it from the address bar.</p>
+</section>
+
+<script>
+(function () {
+  var TOKEN_KEY = 'helios-energy-view-token';
+  var REFRESH_MS = 5000;
+
+  function el(id) { return document.getElementById(id); }
+
+  // A tab can hand the token over in the URL; keep it, then forget the URL copy.
+  var params = new URLSearchParams(window.location.search);
+  var supplied = params.get('token');
+  if (supplied) {
+    try { window.localStorage.setItem(TOKEN_KEY, supplied); } catch (e) { /* private mode */ }
+    params.delete('token');
+    var rest = params.toString();
+    window.history.replaceState(null, '', window.location.pathname + (rest ? '?' + rest : ''));
+  }
+
+  function token() {
+    try { return window.localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; }
+  }
+
+  function setStatus(text, tone) {
+    var node = el('status');
+    node.textContent = text;
+    node.className = 'pill' + (tone ? ' ' + tone : '');
+  }
+
+  function show(id, visible) { el(id).hidden = !visible; }
+
+  function number(value, digits) {
+    if (typeof value !== 'number' || !isFinite(value)) return '--';
+    return value.toFixed(digits === undefined ? 2 : digits);
+  }
+
+  function powerOf(metric) {
+    if (!metric || typeof metric.value !== 'number') return '--';
+    return metric.value.toFixed(2);
+  }
+
+  function clock(ms) {
+    if (!ms) return '';
+    return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  }
+
+  function ago(seconds) {
+    if (typeof seconds !== 'number') return '';
+    if (seconds < 60) return seconds + 's ago';
+    if (seconds < 3600) return Math.round(seconds / 60) + 'm ago';
+    return Math.round(seconds / 3600) + 'h ago';
+  }
+
+  function failing() {
+    // A 401 means the stored token is wrong or was rotated.
+    show('cards', false);
+    show('today-card', false);
+    show('setup', true);
+    setStatus('Token needed', 'warn');
+    el('token-input').focus();
+  }
+
+  function render(reading) {
+    show('setup', false);
+    show('cards', true);
+
+    el('home').textContent = powerOf(reading.homeConsumption);
+    el('solar').textContent = powerOf(reading.solarGeneration);
+    el('grid').textContent = powerOf(reading.grid);
+
+    var flow = (reading.grid && reading.grid.flow) || 'idle';
+    el('grid-sub').textContent = flow.charAt(0).toUpperCase() + flow.slice(1);
+
+    var battery = reading.battery || {};
+    var percent = typeof battery.percentage === 'number' ? Math.max(0, Math.min(100, battery.percentage)) : 0;
+    el('battery').textContent = typeof battery.percentage === 'number' ? String(Math.round(battery.percentage)) : '--';
+    el('battery-bar').style.width = percent + '%';
+
+    var watts = typeof battery.rawPowerWatts === 'number' ? battery.rawPowerWatts : null;
+    var batteryNote = '';
+    if (watts !== null && Math.abs(watts) > 20) {
+      batteryNote = (watts < 0 ? 'Charging ' : 'Discharging ') + number(Math.abs(watts) / 1000) + ' kW';
+    } else {
+      batteryNote = 'Idle';
+    }
+    if (typeof battery.energyKWh === 'number' && typeof battery.capacityKWh === 'number') {
+      batteryNote += ' · ' + battery.energyKWh.toFixed(1) + ' of ' + battery.capacityKWh.toFixed(1) + ' kWh';
+    }
+    el('battery-sub').textContent = batteryNote;
+
+    el('solar-sub').textContent = reading.today && typeof reading.today.solar === 'number'
+      ? reading.today.solar.toFixed(2) + ' kWh generated today'
+      : '\u00a0';
+    el('home-sub').textContent = reading.today && typeof reading.today.consumption === 'number'
+      ? reading.today.consumption.toFixed(2) + ' kWh used today'
+      : '\u00a0';
+
+    var today = reading.today;
+    if (today) {
+      show('today-card', true);
+      el('t-solar').textContent = number(today.solar) + ' kWh';
+      el('t-import').textContent = number(today.gridImport) + ' kWh';
+      el('t-export').textContent = number(today.gridExport) + ' kWh';
+      el('t-charge').textContent = number(today.batteryCharge) + ' kWh';
+      el('t-discharge').textContent = number(today.batteryDischarge) + ' kWh';
+      el('t-consumption').textContent = number(today.consumption) + ' kWh';
+    } else {
+      show('today-card', false);
+    }
+
+    el('age').textContent = 'Updated ' + clock(reading.timestamp);
+  }
+
+  function banner(message) {
+    var node = el('banner');
+    if (message) {
+      node.textContent = message;
+      node.hidden = false;
+    } else {
+      node.hidden = true;
+    }
+  }
+
+  function describeError(payload) {
+    if (!payload) return '';
+    return payload.detail ? payload.error + ' (' + payload.detail + ')' : payload.error || '';
+  }
+
+  async function load() {
+    var key = token();
+    if (!key) { failing(); return; }
+
+    var headers = { Authorization: 'Bearer ' + key };
+    try {
+      var healthResponse = await fetch('api/health', { headers: headers, cache: 'no-store' });
+      if (healthResponse.status === 401) { failing(); return; }
+      var health = healthResponse.ok ? await healthResponse.json() : null;
+
+      if (health) {
+        el('source').textContent = (health.source || '') + (health.version ? ' · v' + health.version : '');
+        if (health.lastError) {
+          show('error-card', true);
+          el('error-text').textContent = health.lastError;
+        } else {
+          show('error-card', false);
+        }
+        el('age').textContent = health.stale
+          ? 'Reading ' + ago(health.ageSeconds)
+          : 'Live';
+      }
+
+      var snapshotResponse = await fetch('api/snapshot', { headers: headers, cache: 'no-store' });
+      if (snapshotResponse.status === 401) { failing(); return; }
+
+      var payload = await snapshotResponse.json().catch(function () { return null; });
+
+      if (snapshotResponse.ok) {
+        setStatus('Live', 'ok');
+        banner('');
+        render(payload);
+        return;
+      }
+
+      if (payload && payload.stale && payload.lastReading) {
+        // A stale reading is shown, marked, rather than blanking the view.
+        setStatus('Stale', 'warn');
+        banner((payload.error || 'No live reading.') + ' Showing the last reading instead.');
+        render(payload.lastReading);
+        return;
+      }
+
+      setStatus('No reading', 'bad');
+      banner(describeError(payload) || 'The service has no reading yet.');
+      show('cards', false);
+      show('today-card', false);
+    } catch (error) {
+      setStatus('Offline', 'bad');
+      banner('Cannot reach the energy service: ' + (error && error.message ? error.message : error));
+      show('cards', false);
+      show('today-card', false);
+    }
+  }
+
+  function schedule() {
+    window.setTimeout(function () {
+      if (document.visibilityState === 'visible') { load(); }
+      schedule();
+    }, REFRESH_MS);
+  }
+
+  el('token-form').addEventListener('submit', function (event) {
+    event.preventDefault();
+    var value = el('token-input').value.trim();
+    if (!value) return;
+    try {
+      window.localStorage.setItem(TOKEN_KEY, value);
+    } catch (e) {
+      banner('This browser will not store the token.');
+      return;
+    }
+    el('token-input').value = '';
+    load();
+  });
+
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'visible') { load(); }
+  });
+
+  load();
+  schedule();
+})();
+</script>
+</body>
+</html>

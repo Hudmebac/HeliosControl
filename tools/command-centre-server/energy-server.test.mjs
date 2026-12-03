@@ -328,3 +328,24 @@ test('a lost inverter connection is reported as stale, not served as live', asyn
     await energy.close();
   }
 });
+
+test('the built-in view is served without a token and carries no data', async () => {
+  await withServer(async (energy) => {
+    const response = await fetch(energy.url + '/view');
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('content-type') ?? '', /text\/html/);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+
+    const body = await response.text();
+    assert.match(body, /Helios Energy/);
+    // Nothing secret rides along with the page, and it is the static file
+    // rather than a rendering of the current reading.
+    assert.ok(!body.includes(TOKEN), 'the page must not embed the token');
+    const again = await (await fetch(energy.url + '/view')).text();
+    assert.equal(again, body, 'the page must be static');
+
+    // The data it draws from is still guarded.
+    const snapshot = await fetch(energy.url + '/api/snapshot');
+    assert.equal(snapshot.status, 401);
+  });
+});

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import * as nodeFs from 'node:fs/promises';
 /**
  * Helios Command Centre - energy HTTP service.
  *
@@ -555,6 +556,16 @@ function applyCors(req, res, allowedOrigins) {
   res.setHeader('Access-Control-Max-Age', '600');
 }
 
+let cachedView = null;
+
+/** The status page, read once and kept in memory. */
+async function viewHtml() {
+  if (cachedView === null) {
+    cachedView = await nodeFs.readFile(new URL('./energy-view.html', import.meta.url), 'utf8');
+  }
+  return cachedView;
+}
+
 function sendJson(res, status, body) {
   const payload = JSON.stringify(body);
   res.writeHead(status, {
@@ -652,7 +663,7 @@ export function createEnergyServer(config = {}) {
     };
   }
 
-  const server = http.createServer((req, res) => {
+  const server = http.createServer(async (req, res) => {
     applyCors(req, res, settings.allowedOrigins);
 
     if (req.method === 'OPTIONS') {
@@ -670,7 +681,28 @@ export function createEnergyServer(config = {}) {
         version: VERSION,
         source: source.source,
         endpoints: ['/api/health', '/api/snapshot'],
+        view: '/view',
       });
+      return;
+    }
+
+    if (pathname === '/view') {
+      // Static and data-free, so it needs no token: everything it shows it
+      // fetches from the API with the Bearer token it was given.
+      try {
+        const html = await viewHtml();
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Length': Buffer.byteLength(html),
+          'Cache-Control': 'no-store',
+        });
+        res.end(html);
+      } catch (error) {
+        sendJson(res, 500, {
+          error: 'energy-view.html is missing next to energy-server.js.',
+          detail: error instanceof Error ? error.message : String(error),
+        });
+      }
       return;
     }
 
