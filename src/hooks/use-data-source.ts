@@ -118,9 +118,17 @@ export function hasCommandCentreAddress(current: DataSourceSettings): boolean {
  */
 export function resolveReadSource(
   current: DataSourceSettings,
-  options: { budgetExhausted?: boolean; rateLimited?: boolean } = {}
+  options: {
+    budgetExhausted?: boolean;
+    rateLimited?: boolean;
+    hasApiKey?: boolean;
+  } = {}
 ): { kind: DataSourceKind; forcedLocal: boolean; reason: "allowance" | "rate-limited" | null } {
   if (isUsingCommandCentre(current)) {
+    return { kind: "command-centre", forcedLocal: false, reason: null };
+  }
+  if (options.hasApiKey === false && hasCommandCentreAddress(current)) {
+    // Nothing to spend and a local service to ask: go straight to the inverter.
     return { kind: "command-centre", forcedLocal: false, reason: null };
   }
   if (options.budgetExhausted && hasCommandCentreAddress(current)) {

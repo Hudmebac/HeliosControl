@@ -58,6 +58,7 @@ export function useGivEnergyData(apiKey: string | null) {
   const readSource = resolveReadSource(dataSource, {
     budgetExhausted: apiUsage.exhausted,
     rateLimited: isCloudRateLimited(),
+    hasApiKey: Boolean(apiKey),
   });
   const viaLocal = readSource.kind === 'command-centre';
 
@@ -66,6 +67,7 @@ export function useGivEnergyData(apiKey: string | null) {
     const source = resolveReadSource(dataSource, {
       budgetExhausted: apiUsage.exhausted || isBudgetExhausted(),
       rateLimited: isCloudRateLimited(),
+      hasApiKey: Boolean(apiKey),
     });
     const viaCommandCentre = source.kind === 'command-centre';
 

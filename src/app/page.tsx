@@ -2,6 +2,7 @@
 
 import { useState, useEffect } from "react";
 import { useApiKey } from "@/hooks/use-api-key";
+import { useDataSource, hasCommandCentreAddress } from "@/hooks/use-data-source";
 import Link from "next/link";
 import { DashboardGrid } from "@/components/dashboard/DashboardGrid";
 import { Loader2, AlertCircle, Settings, Sunrise, LineChart, Car, Clock, HandCoins, BookUserIcon, Gift, BatteryMedium } from "lucide-react";
@@ -10,6 +11,10 @@ import { Button } from "@/components/ui/button";
 
 export default function HomePage() {
   const { apiKey, isLoading: isApiKeyHookLoading } = useApiKey();
+  // With Command Centre configured the inverter is reachable directly, so a
+  // cloud key is not a prerequisite for seeing live data.
+  const { dataSource, isCommandCentre } = useDataSource();
+  const canReadLocally = isCommandCentre || hasCommandCentreAddress(dataSource);
   const [isClient, setIsClient] = useState(false);
 
   useEffect(() => {
@@ -51,7 +56,7 @@ export default function HomePage() {
 
   return (
     <div className="w-full space-y-6">
-      {apiKey ? (
+      {apiKey || canReadLocally ? (
         <>
           <DashboardGrid apiKey={apiKey} />
           <div className="mt-8 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">

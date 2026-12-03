@@ -8,7 +8,7 @@ import { useToast } from "@/hooks/use-toast";
 import { _fetchGivEnergyAPI } from "@/lib/givenergy";
 import { ApiBudgetExceededError } from "@/lib/api-cache";
 import { getLocalPreset, saveLocalPreset } from "@/lib/command-centre";
-import { getDataSourceSnapshot } from "@/hooks/use-data-source";
+import { getDataSourceSnapshot, resolveReadSource } from "@/hooks/use-data-source";
 import type { NamedPreset, PresetSettings, InverterPresetId, RawPresetResponse, PresetSlot } from '@/lib/types';
 import { useLocalStorageBatterySchedules } from '@/hooks/use-local-storage-battery-schedules';
 
@@ -164,37 +164,60 @@ export default function InverterPresetsPage() {
   const [presetToDelete, setPresetToDelete] = useState<NamedPreset | null>(null);
   const [isDeleteAlertOpen, setIsDeleteAlertOpen] = useState(false);
 
+  // Where the inverter is reachable without the cloud, and whether that is the
+  // preferred path right now (chosen in Settings, or no key to spend).
+  const localSource = useCallback(() => {
+    const snapshot = getDataSourceSnapshot();
+    return snapshot.baseUrl.trim()
+      ? { baseUrl: snapshot.baseUrl, token: snapshot.token }
+      : null;
+  }, []);
+
+  const prefersLocal = useCallback(
+    () =>
+      resolveReadSource(getDataSourceSnapshot(), { hasApiKey: Boolean(apiKey) }).kind ===
+      "command-centre",
+    [apiKey]
+  );
+
   const fetchCurrentDevicePreset = useCallback(async (presetId: InverterPresetId) => {
-    if (!apiKey || !inverterSerial) return null;
+    const local = localSource();
     setIsLoadingDeviceState(true);
     try {
+        // Local first when that is the chosen source: the schedule lives in the
+        // inverter, so asking GivTCP costs no API allowance at all.
+        if (local && prefersLocal()) {
+            try {
+                const settings = await getLocalPreset(local, presetId);
+                setCurrentDeviceValues(prev => ({ ...prev, [presetId]: settings }));
+                return settings;
+            } catch (localError) {
+                console.error(`Command Centre could not supply ${presetId}:`, localError);
+            }
+        }
+
+        if (!apiKey || !inverterSerial) return null;
+
         const response = await _fetchGivEnergyAPI<{ data: PresetSettings }>(apiKey, `/inverter/${inverterSerial}/presets/${presetId}`);
         const settings = response.data;
-        
+
         if (typeof settings?.enabled !== 'boolean' || !Array.isArray(settings?.slots)) {
             console.warn("Received unexpected preset data structure from API for preset:", presetId, settings);
             setCurrentDeviceValues(prev => ({ ...prev, [presetId]: null }));
             return null;
         }
-        
+
         setCurrentDeviceValues(prev => ({ ...prev, [presetId]: settings }));
         return settings;
     } catch (error) {
-        // A refused cloud read is exactly when Command Centre should answer: the
-        // schedule lives in the inverter, and GivTCP on the PC already reads it.
-        if (error instanceof ApiBudgetExceededError) {
-            const source = getDataSourceSnapshot();
-            if (source.baseUrl.trim()) {
-                try {
-                    const local = await getLocalPreset(
-                        { baseUrl: source.baseUrl, token: source.token },
-                        presetId
-                    );
-                    setCurrentDeviceValues(prev => ({ ...prev, [presetId]: local }));
-                    return local;
-                } catch (localError) {
-                    console.error(`Command Centre could not supply ${presetId}:`, localError);
-                }
+        // A refused cloud read is exactly when Command Centre should answer.
+        if (error instanceof ApiBudgetExceededError && local) {
+            try {
+                const fallback = await getLocalPreset(local, presetId);
+                setCurrentDeviceValues(prev => ({ ...prev, [presetId]: fallback }));
+                return fallback;
+            } catch (localError) {
+                console.error(`Command Centre could not supply ${presetId}:`, localError);
             }
         }
         console.error(`Failed to fetch current device preset for ${presetId}:`, error);
@@ -204,7 +227,7 @@ export default function InverterPresetsPage() {
     } finally {
         setIsLoadingDeviceState(false);
     }
-  }, [apiKey, inverterSerial, toast]);
+  }, [apiKey, inverterSerial, toast, localSource, prefersLocal]);
   
   const areSettingsEqual = useCallback((s1?: PresetSettings | null, s2?: PresetSettings | null): boolean => {
       if (!s1 || !s2) return false;
@@ -247,39 +270,38 @@ export default function InverterPresetsPage() {
   }, [currentDeviceValues, presets, activeTab, areSettingsEqual]);
 
   const handleActivatePreset = async (preset: NamedPreset) => {
-    if (!apiKey || !inverterSerial) return;
+    const local = localSource();
+    if (!apiKey && !local) return;
     setIsActivating(preset.id);
     try {
-        await _fetchGivEnergyAPI(apiKey, `/inverter/${inverterSerial}/presets/${preset.presetId}`, {
+        if (local && prefersLocal()) {
+            await saveLocalPreset(local, preset.presetId, preset.settings);
+            toast({ title: "Preset Activated", description: `"${preset.name}" was written to the inverter by Command Centre.` });
+            return;
+        }
+        await _fetchGivEnergyAPI(apiKey!, `/inverter/${inverterSerial}/presets/${preset.presetId}`, {
             method: 'POST',
             body: JSON.stringify(preset.settings),
         });
         toast({ title: "Preset Activated", description: `"${preset.name}" is now active on the inverter.` });
     } catch (error) {
         // Writing is what a throttled key blocks hardest, so ask the PC first.
-        if (error instanceof ApiBudgetExceededError) {
-            const source = getDataSourceSnapshot();
-            if (source.baseUrl.trim()) {
-                try {
-                    await saveLocalPreset(
-                        { baseUrl: source.baseUrl, token: source.token },
-                        preset.presetId,
-                        preset.settings
-                    );
-                    toast({
-                        title: "Preset Activated",
-                        description: `"${preset.name}" was written to the inverter by Command Centre.`,
-                    });
-                    return;
-                } catch (localError) {
-                    console.error("Command Centre could not write the schedule:", localError);
-                    toast({
-                        variant: "destructive",
-                        title: "Activation Error",
-                        description: localError instanceof Error ? localError.message : "Command Centre could not write the schedule.",
-                    });
-                    return;
-                }
+        if (error instanceof ApiBudgetExceededError && local) {
+            try {
+                await saveLocalPreset(local, preset.presetId, preset.settings);
+                toast({
+                    title: "Preset Activated",
+                    description: `"${preset.name}" was written to the inverter by Command Centre.`,
+                });
+                return;
+            } catch (localError) {
+                console.error("Command Centre could not write the schedule:", localError);
+                toast({
+                    variant: "destructive",
+                    title: "Activation Error",
+                    description: localError instanceof Error ? localError.message : "Command Centre could not write the schedule.",
+                });
+                return;
             }
         }
         toast({ variant: "destructive", title: "Activation Error", description: "An unexpected error occurred." });

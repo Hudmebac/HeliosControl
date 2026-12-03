@@ -13,7 +13,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 
 interface DashboardGridProps {
-  apiKey: string;
+  apiKey: string | null;
 }
 
 interface CardDetails {
