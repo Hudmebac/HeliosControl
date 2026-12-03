@@ -4,6 +4,8 @@ import { useEffect, useSyncExternalStore } from "react";
 import { getDeviceIDs } from "@/lib/givenergy";
 import { clearApiCache } from "@/lib/api-cache";
 import type { GivEnergyIDs } from "@/lib/types";
+import { getCommandCentreHealth } from "@/lib/command-centre";
+import { getDataSourceSnapshot } from "@/hooks/use-data-source";
 
 const API_KEY_STORAGE_KEY = "helios-control-api-key";
 const INVERTER_SERIAL_STORAGE_KEY = "helios-control-inverter-serial";
@@ -142,6 +144,38 @@ function syncDeviceIDsFromState(): void {
 }
 
 /**
+ * The inverter serial when GivEnergy cannot tell us.
+ *
+ * Command Centre on the home PC reads the inverter directly, so it knows the
+ * serial even while the cloud API is rate-limiting the key. Filling it in here
+ * is what keeps the app usable through a throttle.
+ */
+async function adoptSerialFromCommandCentre(): Promise<boolean> {
+  if (state.inverterSerial) return true;
+
+  const source = getDataSourceSnapshot();
+  if (!source.baseUrl.trim()) return false;
+
+  try {
+    const health = await getCommandCentreHealth({ baseUrl: source.baseUrl, token: source.token });
+    const serial = health.inverter?.serial?.trim();
+    if (!serial) return false;
+
+    const ids = {
+      inverterSerial: serial,
+      evChargerId: state.evChargerId,
+      batteryNominalCapacityKWh: state.batteryNominalCapacityKWh,
+    } as GivEnergyIDs;
+    persistIdentifiers(ids);
+    setState({ inverterSerial: serial, deviceIDs: ids, deviceIDsError: null });
+    return true;
+  } catch {
+    // No local service, or no serial in its answer: leave it blank and quiet.
+    return false;
+  }
+}
+
+/**
  * Resolve the inverter serial / EV charger UUID for a key.
  *
  * This is the only place that spends calls on discovery, and callers share a
@@ -170,13 +204,11 @@ export function refreshDeviceIDs(apiKey: string): Promise<void> {
       });
     } catch (error: any) {
       console.error("Failed to fetch device IDs:", error);
+      // Keep whatever serial we already had: a rate-limited lookup says
+      // nothing about it, and wiping it left the dashboard with no device at all.
       setState({
         deviceIDsError: error?.message || "Failed to retrieve device identifiers.",
-        deviceIDs: null,
-        inverterSerial: null,
-        evChargerId: null,
       });
-      forgetIdentifiers();
       throw error;
     } finally {
       setState({ isDeviceIDsLoading: false });
@@ -217,9 +249,15 @@ function initialize(): void {
 
   // Only discover when this key has never been resolved on this browser.
   if (storedKey && !identifiers.inverterSerial) {
-    refreshDeviceIDs(storedKey).catch(() => {
-      /* surfaced through deviceIDsError */
-    });
+    refreshDeviceIDs(storedKey)
+      .catch(() => {
+        /* surfaced through deviceIDsError */
+      })
+      .finally(() => {
+        void adoptSerialFromCommandCentre();
+      });
+  } else {
+    void adoptSerialFromCommandCentre();
   }
 }
 
@@ -237,7 +275,12 @@ export async function saveApiKey(key: string): Promise<void> {
       batteryNominalCapacityKWh: null,
       deviceIDs: null,
     });
-    await refreshDeviceIDs(key);
+    // Saving the key is a local action. A throttled or offline lookup must not
+    // report the save as failed, and must not throw the key away.
+    await refreshDeviceIDs(key).catch(() => {
+      /* surfaced through deviceIDsError */
+    });
+    await adoptSerialFromCommandCentre();
   } finally {
     setState({ isProcessingNewKey: false });
   }

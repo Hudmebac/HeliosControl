@@ -33,7 +33,7 @@ import { DataSourcePanel } from "@/components/settings/DataSourcePanel";
 
 export function SettingsSheetContent() {
   const { refreshInterval, setRefreshInterval, refreshIntervalOptions, isSettingsLoaded } = useAppSettings();
-  const { apiKey, inverterSerial, evChargerId, fetchAndSetDeviceIDs, isDeviceIDsLoading } = useApiKey();
+  const { apiKey, inverterSerial, evChargerId, deviceIDsError, fetchAndSetDeviceIDs, isDeviceIDsLoading } = useApiKey();
 
   return (
     <SheetContent className="w-full sm:max-w-lg overflow-y-auto">
@@ -65,6 +65,13 @@ export function SettingsSheetContent() {
                 <div className="flex items-center gap-2">
                   <span className="text-sm text-muted-foreground break-all">{inverterSerial || 'N/A'}</span>
                 </div>
+                {!inverterSerial && (
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    {deviceIDsError
+                      ? `Could not look it up: ${deviceIDsError} It is filled in from Command Centre when that is configured.`
+                      : 'Looked up once from GivEnergy, or from Command Centre when the key is rate-limited.'}
+                  </p>
+                )}
               </div>
 
               <Separator /> {/* Add a separator for better visual separation */}
