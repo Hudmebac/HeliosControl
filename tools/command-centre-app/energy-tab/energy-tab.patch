@@ -1,4 +1,4 @@
-From e0c050705e388889c033998f5e4ce52ea4bea37c Mon Sep 17 00:00:00 2001
+From 5462e3df474a58114dcc0d5b0477d1c27d4a8a83 Mon Sep 17 00:00:00 2001
 From: heliosheggie <heliosheggie@gmail.com>
 Date: Thu, 3 Dec 2026 20:49:48 +0000
 Subject: [PATCH] feat(energy): add the Energy side tab and the local energy
@@ -28,13 +28,13 @@ Co-Authored-By: Codebuff <noreply@codebuff.com>
  src/main/energy-server.mjs      | 895 ++++++++++++++++++++++++++++++++
  src/main/energy-view.html       | 378 ++++++++++++++
  src/main/ipc.js                 |   8 +
- src/main/main.js                |  83 +++
+ src/main/main.js                |  84 +++
  src/main/preload.js             |   3 +
  src/renderer/index.html         |   1 +
  src/renderer/js/api.js          |   3 +
  src/renderer/js/app.js          |   3 +
  src/renderer/js/views/energy.js |  78 +++
- 9 files changed, 1452 insertions(+)
+ 9 files changed, 1453 insertions(+)
  create mode 100644 src/main/energy-server.mjs
  create mode 100644 src/main/energy-view.html
  create mode 100644 src/renderer/js/views/energy.js
@@ -1344,7 +1344,7 @@ index 5662b13..233c139 100644
  
    expose('helios:app:confirm:create', guard('app.read', async (payload) => {
 diff --git a/src/main/main.js b/src/main/main.js
-index f462a83..c43b427 100644
+index f462a83..699fb78 100644
 --- a/src/main/main.js
 +++ b/src/main/main.js
 @@ -43,6 +43,7 @@ const isDev = process.argv.includes('--dev');
@@ -1355,7 +1355,7 @@ index f462a83..c43b427 100644
  
  function log(message) {
    if (isDev || isSmoke) process.stdout.write(`[helios] ${message}\n`);
-@@ -281,6 +282,79 @@ function installGlobalSecurity() {
+@@ -281,6 +282,80 @@ function installGlobalSecurity() {
    });
  }
  
@@ -1395,6 +1395,7 @@ index f462a83..c43b427 100644
 +      mode: configured.mode,
 +      inverterHost: configured.inverterHost,
 +      inverterPort: configured.inverterPort,
++      inverterSerial: configured.inverterSerial,
 +      givtcpUrl: configured.givtcpUrl,
 +      batterySign: configured.batterySign,
 +      refreshSeconds: configured.refreshSeconds,
@@ -1435,7 +1436,7 @@ index f462a83..c43b427 100644
  if (!app.requestSingleInstanceLock() && !isSmoke) {
    app.quit();
  } else {
-@@ -304,6 +378,7 @@ if (!app.requestSingleInstanceLock() && !isSmoke) {
+@@ -304,6 +379,7 @@ if (!app.requestSingleInstanceLock() && !isSmoke) {
          return;
        }
        if (isDev) window.webContents.openDevTools({ mode: 'detach' });
@@ -1443,7 +1444,7 @@ index f462a83..c43b427 100644
      } catch (error) {
        process.stderr.write(`[helios] boot failed: ${error.stack || error.message}\n`);
        app.exit(1);
-@@ -324,6 +399,14 @@ if (!app.requestSingleInstanceLock() && !isSmoke) {
+@@ -324,6 +400,14 @@ if (!app.requestSingleInstanceLock() && !isSmoke) {
        services.mqtt.closeAll();
        services.alexaAccount.stop();
      }

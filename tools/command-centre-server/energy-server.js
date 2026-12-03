@@ -504,8 +504,16 @@ function createSource(settings) {
 // ---------------------------------------------------------------------------
 
 function resolveConfig(config) {
+  // Never simulate by default. A service with nothing configured must refuse to
+  // start rather than serve invented numbers that look like the real inverter;
+  // simulation has to be asked for (--mock, or mode: 'mock').
   const mode =
-    config.mode ?? (config.inverterHost ? 'modbus' : config.givtcpUrl ? 'givtcp' : 'mock');
+    config.mode ?? (config.inverterHost ? 'modbus' : config.givtcpUrl ? 'givtcp' : null);
+  if (!mode) {
+    throw new Error(
+      'No inverter configured: set inverterHost (modbus) or givtcpUrl, or pass --mock explicitly for simulated data.'
+    );
+  }
   const refreshSeconds = clamp(config.refreshSeconds ?? DEFAULT_REFRESH_SECONDS, 2, 3600);
 
   return {
@@ -526,6 +534,9 @@ function resolveConfig(config) {
       1,
       86_400
     ),
+    // Pin the inverter: readings from any other serial (a second inverter on the
+    // LAN, or a simulated source) are refused instead of shown as yours.
+    inverterSerial: config.inverterSerial ? String(config.inverterSerial).trim() : null,
     mock: config.mock ?? {},
     log: config.log ?? console,
   };
@@ -608,6 +619,12 @@ export function createEnergyServer(config = {}) {
     refreshing = (async () => {
       try {
         const reading = await source.read();
+        const expected = settings.inverterSerial;
+        if (expected && String(reading?.serial ?? '').trim() !== expected) {
+          throw new Error(
+            `reading came from inverter ${reading?.serial || 'unknown'}, not ${expected}`
+          );
+        }
         state.reading = reading;
         state.snapshot = toContract(reading);
         state.lastOkAt = Date.now();

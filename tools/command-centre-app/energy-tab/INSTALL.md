@@ -40,7 +40,9 @@ If `git am` complains about identity, set it once:
 ## Nothing is simulated behind your back
 
 - With no inverter configured the service **does not start**, and the tab says
-  so. There is no fallback to invented numbers.
+  so. There is no fallback to invented numbers, and the server has no implicit
+  mock mode any more: no `mode`, no `inverterHost`, no `givtcpUrl` is an error,
+  not a simulation.
 - The app never serves simulated data: `"mode": "mock"` is ignored, so Helios
   Control always retrieves real readings from this service.
 - `node src/main/energy-server.mjs --mock` still exists as a standalone dry run.
@@ -66,10 +68,16 @@ Add to the app's settings (`data/state.json`, key `settings.energy`):
 "energy": {
   "inverterHost": "192.168.1.50",
   "mode": "modbus",
+  "inverterSerial": "FA2411G150",
   "port": 8484,
   "refreshSeconds": 15
 }
 ```
+
+`inverterSerial` is optional but worth setting: readings whose serial does not
+match are **refused** rather than shown, so a second inverter on the LAN — or a
+simulated source — can never be mistaken for yours. The log and `/api/health`
+name the serial that disagreed.
 
 or, if GivTCP already owns the dongle:
 
@@ -91,3 +99,5 @@ Tailscale) and use the tunnel's HTTPS address in Helios Control.
 | `500` in the frame | `energy-view.html` was not copied beside the server |
 | Numbers never change | The inverter is not answering; the page shows **Stale** and the last reading's age |
 | Red **Simulated** pill | `mode: "mock"` — that data is generated |
+| Test connection says `via mock — inverter MOCK000000` | No `inverterHost`/`givtcpUrl` is set, so nothing is being read |
+| `inverter … not FA2411G150` in the log | Something else answered the address (wrong host, GivTCP on another inverter, or a mock source) |

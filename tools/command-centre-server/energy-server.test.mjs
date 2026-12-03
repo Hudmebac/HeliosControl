@@ -16,7 +16,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import ts from 'typescript';
 
-import { startEnergyServer } from './energy-server.js';
+import { startEnergyServer, createEnergyServer } from './energy-server.js';
 
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -375,6 +375,36 @@ test('a simulated reading is marked so no client can present it as live', async 
       await fetch(`${service.url}/api/health`, { headers: { authorization: 'Bearer mock-token' } })
     ).json();
     assert.equal(health.mock, true);
+  } finally {
+    await service.close();
+  }
+});
+
+test('a service with no inverter refuses to start instead of simulating', () => {
+  assert.throws(() => createEnergyServer({ token: 'x' }), /No inverter configured/);
+});
+
+test('readings from a different inverter are refused when a serial is pinned', async () => {
+  const service = await startEnergyServer({
+    port: 0,
+    host: '127.0.0.1',
+    token: 'pinned-token',
+    mode: 'mock',
+    inverterSerial: 'FA2411G150',
+    refreshSeconds: 2,
+    log: { warn() {}, log() {} },
+  });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const snapshot = await fetch(`${service.url}/api/snapshot`, {
+      headers: { authorization: 'Bearer pinned-token' },
+    });
+    assert.equal(snapshot.status, 503, 'no reading should be served from the wrong inverter');
+
+    const health = await (
+      await fetch(`${service.url}/api/health`, { headers: { authorization: 'Bearer pinned-token' } })
+    ).json();
+    assert.match(String(health.lastError), /not FA2411G150/);
   } finally {
     await service.close();
   }
