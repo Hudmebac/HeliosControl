@@ -493,3 +493,105 @@ test('a service without GivTCP says schedules cannot be read, and does not inven
     await energy.close();
   }
 });
+
+test('battery options are read from GivTCP and writes are refused until enabled', async () => {
+  const written = [];
+  const server = http.createServer((req, res) => {
+    if (req.method === 'POST') {
+      let body = '';
+      req.on('data', (chunk) => (body += chunk));
+      req.on('end', () => {
+        written.push(JSON.parse(body));
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ success: true }));
+      });
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        result: {
+          Battery_Reserve: 8,
+          Charge_Target_SOC: 95,
+          Discharge_Target_SOC: 10,
+        },
+      })
+    );
+  });
+  const port = await new Promise((resolve) =>
+    server.listen(0, '127.0.0.1', () => resolve(server.address().port))
+  );
+
+  const make = (allowWrites) =>
+    startEnergyServer({
+      port: 0,
+      host: '127.0.0.1',
+      token: TOKEN,
+      mode: 'givtcp',
+      givtcpUrl: `http://127.0.0.1:${port}`,
+      refreshSeconds: 60,
+      allowWrites,
+      log: { warn() {}, log() {} },
+    });
+
+  const locked = await make(false);
+  const unlocked = await make(true);
+
+  const call = (energy, path, init) =>
+    fetch(`${energy.url}${path}`, {
+      ...init,
+      headers: {
+        Authorization: `Bearer ${TOKEN}`,
+        ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
+      },
+    });
+
+  try {
+    const read = await (await call(locked, '/api/battery-options')).json();
+    assert.deepEqual(read.data, {
+      reservePercent: 8,
+      chargeTargetPercent: 95,
+      dischargeTargetPercent: 10,
+    });
+
+    // Reading is safe; writing is not, and is off by default.
+    const refused = await call(locked, '/api/battery-options', {
+      method: 'POST',
+      body: JSON.stringify({ reservePercent: 20 }),
+    });
+    assert.equal(refused.status, 403);
+    assert.match((await refused.json()).error, /allowWrites/);
+
+    const refusedPreset = await call(locked, '/api/presets/timed-charge', {
+      method: 'POST',
+      body: JSON.stringify({ enabled: true, slots: [] }),
+    });
+    assert.equal(refusedPreset.status, 403);
+
+    // Enabled: the write goes to GivTCP as registers, and unused slots are cleared.
+    const wrote = await call(unlocked, '/api/presets/timed-charge', {
+      method: 'POST',
+      body: JSON.stringify({
+        enabled: true,
+        slots: [{ start_time: '00:30', end_time: '04:30', percent_limit: 90 }],
+      }),
+    });
+    assert.equal(wrote.status, 200);
+    assert.deepEqual(written[0], {
+      Charge_start_time_slot_1: '00:30',
+      Charge_end_time_slot_1: '04:30',
+      Charge_target_soc_1: 90,
+      Charge_start_time_slot_2: '00:00',
+      Charge_end_time_slot_2: '00:00',
+      Charge_target_soc_2: 4,
+      Charge_start_time_slot_3: '00:00',
+      Charge_end_time_slot_3: '00:00',
+      Charge_target_soc_3: 4,
+      Charge_enable: 1,
+    });
+  } finally {
+    await locked.close();
+    await unlocked.close();
+    server.close();
+  }
+});

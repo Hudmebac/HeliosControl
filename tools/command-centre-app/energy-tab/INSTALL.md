@@ -117,3 +117,26 @@ Tailscale) and use the tunnel's HTTPS address in Helios Control.
 | Red **Simulated** pill | `mode: "mock"` — that data is generated |
 | Test connection says `via mock — inverter MOCK000000` | No `inverterHost`/`givtcpUrl` is set, so nothing is being read |
 | `inverter … not FA2411G150` in the log | Something else answered the address (wrong host, GivTCP on another inverter, or a mock source) |
+
+### Battery options and writing schedules back
+
+The Battery Options page and the "apply" button on the schedule pages write to
+the inverter through Command Centre. Writes are **off by default**, because the
+service is reachable on your LAN:
+
+```json
+"energy": {
+  "givtcpUrl": "http://127.0.0.1:8099",
+  "mode": "givtcp",
+  "inverterSerial": "FA2411G150",
+  "allowWrites": true
+}
+```
+
+- `GET /api/battery-options` reads reserve, charge target and discharge target
+  from GivTCP (`Battery_Reserve`, `Charge_Target_SOC`, `Discharge_Target_SOC`).
+- `POST /api/battery-options` writes those three registers.
+- `POST /api/presets/{id}` writes the charge or discharge slots; unused slots are
+  written as `00:00-00:00`, which is how GivEnergy disables one.
+- With `allowWrites` absent the service answers **403** and says which setting to
+  change; nothing is written.

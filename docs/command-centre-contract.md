@@ -184,3 +184,20 @@ without a second code path:
 - `502` when GivTCP itself fails; the body names the detail.
 - Reads only. Writing a schedule back to the inverter is not part of this
   contract yet, so a client that edits schedules must use the cloud.
+
+## Battery options: `GET|POST /api/battery-options`
+
+```json
+{ "data": { "reservePercent": 8, "chargeTargetPercent": 95, "dischargeTargetPercent": 10 }, "source": "givtcp" }
+```
+
+`GET` reads, `POST` writes the same shape back and returns the re-read values.
+`501` without GivTCP; `403` when the service has writes disabled
+(`settings.energy.allowWrites`), which is the default.
+
+## Writing a schedule: `POST /api/presets/{presetId}`
+
+Body is a preset (`{ "enabled": true, "slots": [...] }`), the reply is the preset
+as stored. `403` when writes are disabled, `501` without GivTCP, `502` when
+GivTCP refuses. Register names are sent in GivTCP's own casing
+(`Charge_start_time_slot_1`, `Discharge_enable`, …).

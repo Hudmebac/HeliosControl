@@ -7,7 +7,7 @@ import { useApiKey } from "@/hooks/use-api-key";
 import { useToast } from "@/hooks/use-toast";
 import { _fetchGivEnergyAPI } from "@/lib/givenergy";
 import { ApiBudgetExceededError } from "@/lib/api-cache";
-import { getLocalPreset } from "@/lib/command-centre";
+import { getLocalPreset, saveLocalPreset } from "@/lib/command-centre";
 import { getDataSourceSnapshot } from "@/hooks/use-data-source";
 import type { NamedPreset, PresetSettings, InverterPresetId, RawPresetResponse, PresetSlot } from '@/lib/types';
 import { useLocalStorageBatterySchedules } from '@/hooks/use-local-storage-battery-schedules';
@@ -256,6 +256,32 @@ export default function InverterPresetsPage() {
         });
         toast({ title: "Preset Activated", description: `"${preset.name}" is now active on the inverter.` });
     } catch (error) {
+        // Writing is what a throttled key blocks hardest, so ask the PC first.
+        if (error instanceof ApiBudgetExceededError) {
+            const source = getDataSourceSnapshot();
+            if (source.baseUrl.trim()) {
+                try {
+                    await saveLocalPreset(
+                        { baseUrl: source.baseUrl, token: source.token },
+                        preset.presetId,
+                        preset.settings
+                    );
+                    toast({
+                        title: "Preset Activated",
+                        description: `"${preset.name}" was written to the inverter by Command Centre.`,
+                    });
+                    return;
+                } catch (localError) {
+                    console.error("Command Centre could not write the schedule:", localError);
+                    toast({
+                        variant: "destructive",
+                        title: "Activation Error",
+                        description: localError instanceof Error ? localError.message : "Command Centre could not write the schedule.",
+                    });
+                    return;
+                }
+            }
+        }
         toast({ variant: "destructive", title: "Activation Error", description: "An unexpected error occurred." });
     } finally {
         await fetchCurrentDevicePreset(preset.presetId);

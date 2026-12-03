@@ -68,7 +68,8 @@ interface RawResponse {
 /** One request, with the status kept so callers can interpret a 503. */
 async function requestRaw(
   config: CommandCentreConfig,
-  path: string
+  path: string,
+  init: { method?: "GET" | "POST"; body?: unknown } = {}
 ): Promise<RawResponse> {
   const base = normaliseBaseUrl(config.baseUrl);
   if (!base) {
@@ -80,11 +81,13 @@ async function requestRaw(
   let response: Response;
   try {
     response = await fetch(url, {
-      method: "GET",
+      method: init.method ?? "GET",
       headers: {
         Accept: "application/json",
+        ...(init.body === undefined ? {} : { "Content-Type": "application/json" }),
         ...(config.token ? { Authorization: `Bearer ${config.token}` } : {}),
       },
+      ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
       // Never let a stale local reading be served from the HTTP cache.
       cache: "no-store",
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
@@ -154,6 +157,62 @@ export async function getLocalPreset(
   const data = (body as { data?: PresetSettings } | null)?.data;
   if (!data || typeof data.enabled !== "boolean" || !Array.isArray(data.slots)) {
     throw new CommandCentreError("Command Centre replied without a schedule.");
+  }
+  return data;
+}
+
+export interface BatteryOptions {
+  reservePercent: number;
+  chargeTargetPercent: number;
+  dischargeTargetPercent: number;
+}
+
+function readPresetBody(body: unknown): PresetSettings {
+  const data = (body as { data?: PresetSettings } | null)?.data;
+  if (!data || typeof data.enabled !== "boolean" || !Array.isArray(data.slots)) {
+    throw new CommandCentreError("Command Centre replied without a schedule.");
+  }
+  return data;
+}
+
+/** Write a schedule through the local service (needs settings.energy.allowWrites). */
+export async function saveLocalPreset(
+  config: CommandCentreConfig,
+  presetId: InverterPresetId,
+  settings: PresetSettings
+): Promise<PresetSettings> {
+  const { status, ok, body } = await requestRaw(config, `/api/presets/${presetId}`, {
+    method: "POST",
+    body: settings,
+  });
+  if (!ok) throw describeFailure(status, body);
+  return readPresetBody(body);
+}
+
+export async function getLocalBatteryOptions(
+  config: CommandCentreConfig
+): Promise<BatteryOptions> {
+  const { status, ok, body } = await requestRaw(config, "/api/battery-options");
+  if (!ok) throw describeFailure(status, body);
+  const data = (body as { data?: BatteryOptions } | null)?.data;
+  if (!data || typeof data.reservePercent !== "number") {
+    throw new CommandCentreError("Command Centre replied without battery options.");
+  }
+  return data;
+}
+
+export async function saveLocalBatteryOptions(
+  config: CommandCentreConfig,
+  options: BatteryOptions
+): Promise<BatteryOptions> {
+  const { status, ok, body } = await requestRaw(config, "/api/battery-options", {
+    method: "POST",
+    body: options,
+  });
+  if (!ok) throw describeFailure(status, body);
+  const data = (body as { data?: BatteryOptions } | null)?.data;
+  if (!data || typeof data.reservePercent !== "number") {
+    throw new CommandCentreError("Command Centre replied without battery options.");
   }
   return data;
 }

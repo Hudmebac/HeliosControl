@@ -295,6 +295,30 @@ function truthy(value) {
  * Charge slots and discharge slots are separate register sets; "timed export" is
  * the discharge set with export enabled, which is how GivEnergy models it too.
  */
+function clampPercent(value, fallback = 0) {
+  const n = num(value);
+  if (n === null || n === undefined) return fallback;
+  return Math.min(100, Math.max(0, Math.round(n)));
+}
+
+/** Battery options as GivTCP reports them; the same three keys it can write. */
+function batteryOptionsFromGivTcp(result) {
+  return {
+    reservePercent: clampPercent(
+      findKey(result, ['battery_reserve', 'battery_reserve_soc', 'battery_pause_soc']),
+      4
+    ),
+    chargeTargetPercent: clampPercent(
+      findKey(result, ['charge_target_soc', 'charge_target_soc_1']),
+      100
+    ),
+    dischargeTargetPercent: clampPercent(
+      findKey(result, ['discharge_target_soc', 'discharge_target_soc_1']),
+      4
+    ),
+  };
+}
+
 function presetsFromGivTcp(result, presetId) {
   const kind = presetId === 'timed-charge' ? 'charge' : 'discharge';
   const slots = [];
@@ -346,8 +370,54 @@ function createGivTcpSource(settings) {
     }
   }
 
+  async function writeRegisters(registers) {
+    const response = await fetch(`${base}/writeData`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(registers),
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!response.ok) {
+      throw new Error(`GivTCP rejected the write (${response.status}).`);
+    }
+    return response.json().catch(() => ({}));
+  }
+
   return {
     source: 'givtcp',
+    async readBatteryOptions() {
+      const body = await fetchReadData();
+      return batteryOptionsFromGivTcp(body?.result ?? body);
+    },
+    async writeBatteryOptions(options) {
+      // Same register names the read uses, so a read-back confirms the write.
+      await writeRegisters({
+        Battery_Reserve: clampPercent(options?.reservePercent, 4),
+        Charge_Target_SOC: clampPercent(options?.chargeTargetPercent, 100),
+        Discharge_Target_SOC: clampPercent(options?.dischargeTargetPercent, 4),
+      });
+      return this.readBatteryOptions();
+    },
+    async writePreset(presetId, settings) {
+      // GivTCP matches register names exactly on a write, so use its casing.
+      const prefix = presetId === 'timed-charge' ? 'Charge' : 'Discharge';
+      const slots = Array.isArray(settings?.slots) ? settings.slots.slice(0, 3) : [];
+      const registers = {};
+
+      // Unused slots are written as 00:00-00:00, which is how GivEnergy disables
+      // one; leaving the old times behind would keep a phantom slot active.
+      for (let index = 0; index < 3; index += 1) {
+        const slot = slots[index];
+        const n = index + 1;
+        registers[`${prefix}_start_time_slot_${n}`] = slot ? toHhMm(slot.start_time) : '00:00';
+        registers[`${prefix}_end_time_slot_${n}`] = slot ? toHhMm(slot.end_time) : '00:00';
+        registers[`${prefix}_target_soc_${n}`] = slot ? clampPercent(slot.percent_limit, 100) : 4;
+      }
+      registers[`${prefix}_enable`] = settings?.enabled ? 1 : 0;
+
+      await writeRegisters(registers);
+      return presetsFromGivTcp(registers, presetId);
+    },
     async readPresets(presetId) {
       // Same /readData dump the live readings use: no extra inverter traffic.
       const body = await fetchReadData();
@@ -594,9 +664,24 @@ function resolveConfig(config) {
     // Pin the inverter: readings from any other serial (a second inverter on the
     // LAN, or a simulated source) are refused instead of shown as yours.
     inverterSerial: config.inverterSerial ? String(config.inverterSerial).trim() : null,
+    // Writes change the inverter, so they are off unless the owner asks for them.
+    allowWrites: config.allowWrites === true,
     mock: config.mock ?? {},
     log: config.log ?? console,
   };
+}
+
+/** Read a JSON request body, tolerating an empty one. */
+async function readJsonBody(req) {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  const text = Buffer.concat(chunks).toString('utf8').trim();
+  if (!text) return {};
+  try {
+    return JSON.parse(text);
+  } catch {
+    return {};
+  }
 }
 
 function bearerMatches(header, token) {
@@ -798,7 +883,10 @@ export function createEnergyServer(config = {}) {
       return;
     }
 
-    if (req.method !== 'GET') {
+    // Reads only, except the two endpoints that can write the inverter.
+    const writesAllowed =
+      pathname.startsWith('/api/presets/') || pathname === '/api/battery-options';
+    if (req.method !== 'GET' && !writesAllowed) {
       sendJson(res, 405, { error: `Method ${req.method} not allowed.` });
       return;
     }
@@ -808,10 +896,48 @@ export function createEnergyServer(config = {}) {
       return;
     }
 
+    if (pathname === '/api/battery-options') {
+      if (req.method === 'GET') {
+        if (typeof source.readBatteryOptions !== 'function') {
+          sendJson(res, 501, {
+            error: 'Battery options need GivTCP (settings.energy.givtcpUrl); the Modbus source supplies live readings only.',
+          });
+          return;
+        }
+        try {
+          sendJson(res, 200, { data: await source.readBatteryOptions(), source: source.source });
+        } catch (error) {
+          sendJson(res, 502, { error: 'Could not read battery options from GivTCP.', detail: String(error?.message ?? error) });
+        }
+        return;
+      }
+
+      if (req.method === 'POST') {
+        if (!settings.allowWrites) {
+          sendJson(res, 403, { error: 'Writes are disabled on this service. Set settings.energy.allowWrites to true to change the inverter.' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        try {
+          sendJson(res, 200, { data: await source.writeBatteryOptions(body), source: source.source });
+        } catch (error) {
+          sendJson(res, 502, { error: 'Could not write battery options to GivTCP.', detail: String(error?.message ?? error) });
+        }
+        return;
+      }
+
+      sendJson(res, 405, { error: `Method ${req.method} not allowed.` });
+      return;
+    }
+
     if (pathname.startsWith('/api/presets/')) {
       const presetId = pathname.slice('/api/presets/'.length);
       if (!PRESET_IDS.includes(presetId)) {
         sendJson(res, 404, { error: `Unknown preset "${presetId}".` });
+        return;
+      }
+      if (req.method !== 'GET' && req.method !== 'POST') {
+        sendJson(res, 405, { error: `Method ${req.method} not allowed.` });
         return;
       }
       if (typeof source.readPresets !== 'function') {
@@ -821,6 +947,24 @@ export function createEnergyServer(config = {}) {
         });
         return;
       }
+      if (req.method === 'POST') {
+        if (!settings.allowWrites) {
+          sendJson(res, 403, { error: 'Writes are disabled on this service. Set settings.energy.allowWrites to true to change the inverter.' });
+          return;
+        }
+        if (typeof source.writePreset !== 'function') {
+          sendJson(res, 501, { error: 'Writing schedules needs GivTCP (settings.energy.givtcpUrl).' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        try {
+          sendJson(res, 200, { data: await source.writePreset(presetId, body), source: source.source });
+        } catch (error) {
+          sendJson(res, 502, { error: `Could not write ${presetId} to GivTCP.`, detail: String(error?.message ?? error) });
+        }
+        return;
+      }
+
       try {
         sendJson(res, 200, { data: await source.readPresets(presetId), source: source.source });
       } catch (error) {
