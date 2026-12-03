@@ -13,14 +13,11 @@
  *     ran its own device discovery.
  *  3. A hard monthly budget guard on automatic reads. Commands still go
  *     through, because blocking a user's attempt to start a charge to save a
- *     call would be the wrong trade.
+ *     call would be the wrong trade. The tally it reads is kept by the app
+ *     server (`api-usage-store.ts`), so it is shared by every device.
  */
 
-import {
-  ApiCallGroup,
-  isBudgetExhausted,
-  recordApiCall,
-} from './api-usage';
+import { isBudgetExhausted, startApiUsagePolling } from './api-usage';
 
 export class ApiBudgetExceededError extends Error {
   constructor() {
@@ -34,8 +31,6 @@ export class ApiBudgetExceededError extends Error {
 export interface CachePolicy {
   /** How long a stored response may be reused. */
   ttlMs: number;
-  /** Used for the usage breakdown in Settings. */
-  group: ApiCallGroup;
   /** Whether the response can be stored at all. */
   cacheable: boolean;
   /** False for anything that changes server state. */
@@ -49,7 +44,6 @@ const DAY = 24 * HOUR;
 
 const DEFAULT_READ_POLICY: CachePolicy = {
   ttlMs: 30 * SECOND,
-  group: 'other',
   cacheable: true,
   readOnly: true,
 };
@@ -57,28 +51,28 @@ const DEFAULT_READ_POLICY: CachePolicy = {
 /** Endpoint shape -> freshness window and usage category. */
 const POLICIES: Array<{ match: RegExp; policy: CachePolicy }> = [
   // Device topology is effectively static between hardware changes.
-  { match: /^\/communication-device(\/|$)/, policy: { ttlMs: 7 * DAY, group: 'devices', cacheable: true, readOnly: true } },
-  { match: /^\/ev-charger$/, policy: { ttlMs: 7 * DAY, group: 'devices', cacheable: true, readOnly: true } },
-  { match: /^\/account$/, policy: { ttlMs: DAY, group: 'account', cacheable: true, readOnly: true } },
+  { match: /^\/communication-device(\/|$)/, policy: { ttlMs: 7 * DAY, cacheable: true, readOnly: true } },
+  { match: /^\/ev-charger$/, policy: { ttlMs: 7 * DAY, cacheable: true, readOnly: true } },
+  { match: /^\/account$/, policy: { ttlMs: DAY, cacheable: true, readOnly: true } },
 
   // Live readings - short windows, long enough for components to share a fetch.
-  { match: /^\/inverter\/[^/]+\/system-data\/latest$/, policy: { ttlMs: 12 * SECOND, group: 'live', cacheable: true, readOnly: true } },
-  { match: /^\/inverter\/[^/]+\/meter-data\/latest$/, policy: { ttlMs: 45 * SECOND, group: 'live', cacheable: true, readOnly: true } },
-  { match: /^\/ev-charger\/[^/]+\/status$/, policy: { ttlMs: 20 * SECOND, group: 'live', cacheable: true, readOnly: true } },
-  { match: /^\/ev-charger\/[^/]+\/meter-data/, policy: { ttlMs: 60 * SECOND, group: 'live', cacheable: true, readOnly: true } },
+  { match: /^\/inverter\/[^/]+\/system-data\/latest$/, policy: { ttlMs: 12 * SECOND, cacheable: true, readOnly: true } },
+  { match: /^\/inverter\/[^/]+\/meter-data\/latest$/, policy: { ttlMs: 45 * SECOND, cacheable: true, readOnly: true } },
+  { match: /^\/ev-charger\/[^/]+\/status$/, policy: { ttlMs: 20 * SECOND, cacheable: true, readOnly: true } },
+  { match: /^\/ev-charger\/[^/]+\/meter-data/, policy: { ttlMs: 60 * SECOND, cacheable: true, readOnly: true } },
 
   // EV charger detail and history.
-  { match: /^\/ev-charger\/[^/]+$/, policy: { ttlMs: 5 * MINUTE, group: 'ev-charger', cacheable: true, readOnly: true } },
-  { match: /^\/ev-charger\/[^/]+\/charging-sessions/, policy: { ttlMs: 5 * MINUTE, group: 'history', cacheable: true, readOnly: true } },
+  { match: /^\/ev-charger\/[^/]+$/, policy: { ttlMs: 5 * MINUTE, cacheable: true, readOnly: true } },
+  { match: /^\/ev-charger\/[^/]+\/charging-sessions/, policy: { ttlMs: 5 * MINUTE, cacheable: true, readOnly: true } },
 
   // Settings reads and command state.
-  { match: /^\/inverter\/[^/]+\/settings\/\d+\/read$/, policy: { ttlMs: 5 * MINUTE, group: 'commands', cacheable: true, readOnly: true } },
-  { match: /^\/inverter\/[^/]+\/presets\//, policy: { ttlMs: 60 * SECOND, group: 'commands', cacheable: true, readOnly: true } },
-  { match: /^\/ev-charger\/[^/]+\/commands\//, policy: { ttlMs: 60 * SECOND, group: 'commands', cacheable: true, readOnly: true } },
-  { match: /^\/ev-charger\/[^/]+\/settings\//, policy: { ttlMs: 5 * MINUTE, group: 'commands', cacheable: true, readOnly: true } },
+  { match: /^\/inverter\/[^/]+\/settings\/\d+\/read$/, policy: { ttlMs: 5 * MINUTE, cacheable: true, readOnly: true } },
+  { match: /^\/inverter\/[^/]+\/presets\//, policy: { ttlMs: 60 * SECOND, cacheable: true, readOnly: true } },
+  { match: /^\/ev-charger\/[^/]+\/commands\//, policy: { ttlMs: 60 * SECOND, cacheable: true, readOnly: true } },
+  { match: /^\/ev-charger\/[^/]+\/settings\//, policy: { ttlMs: 5 * MINUTE, cacheable: true, readOnly: true } },
 
   // Energy flows are a POST query, not a mutation.
-  { match: /\/energy-flows$/, policy: { ttlMs: 15 * MINUTE, group: 'history', cacheable: true, readOnly: true } },
+  { match: /\/energy-flows$/, policy: { ttlMs: 15 * MINUTE, cacheable: true, readOnly: true } },
 ];
 
 function pathOf(endpoint: string): string {
@@ -96,7 +90,7 @@ export function getCachePolicy(endpoint: string, method: string): CachePolicy {
 
   if (verb !== 'GET' && verb !== 'HEAD' && !isEnergyFlowQuery(verb, path)) {
     // Mutations are never cached and never blocked by the budget.
-    return { ttlMs: 0, group: 'commands', cacheable: false, readOnly: false };
+    return { ttlMs: 0, cacheable: false, readOnly: false };
   }
 
   for (const { match, policy } of POLICIES) {
@@ -163,13 +157,12 @@ function invalidateAfterWrite(namespace: string | null, endpoint: string): void 
 }
 
 /**
- * Account for a request made outside `cachedFetch` (the EV charger page calls
- * the proxy directly so it can inspect status codes) and drop anything a
- * command may have invalidated.
+ * Drop anything a command may have invalidated, for a request made outside
+ * `cachedFetch` (the EV charger page calls the proxy directly so it can inspect
+ * status codes). Counting is the proxy route's job now.
  */
 export function trackProxyRequest(endpoint: string, method: string = 'GET'): CachePolicy {
   const policy = getCachePolicy(endpoint, method);
-  recordApiCall(policy.group);
   if (!policy.readOnly) {
     invalidateAfterWrite(null, endpoint);
   }
@@ -205,6 +198,9 @@ export async function cachedFetch<T>(options: CachedRequestOptions<T>): Promise<
   const key = cacheKey(method, options.endpoint, options.body, namespace);
 
   const run = async (): Promise<T> => {
+    // The tally is kept by the app server; make sure this page has a recent
+    // copy of it before deciding whether a read is affordable.
+    if (enforceBudget) startApiUsagePolling();
     if (enforceBudget && isBudgetExhausted()) {
       // Prefer a stale answer over breaking the dashboard.
       const stale = memoryCache.get(key);
@@ -213,7 +209,6 @@ export async function cachedFetch<T>(options: CachedRequestOptions<T>): Promise<
     }
 
     const value = await options.request();
-    recordApiCall(policy.group);
 
     if (!readOnly) {
       invalidateAfterWrite(namespace, options.endpoint);

@@ -20,6 +20,9 @@
 # production
 /build
 
+# server-side state (the GivEnergy usage tally)
+/.data/
+
 # misc
 .DS_Store
 *.pem

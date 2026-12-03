@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { AlertTriangle, Gauge, RotateCcw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -21,8 +21,10 @@ import {
 import { cn } from "@/lib/utils";
 
 /**
- * Shows how much of the GivEnergy cloud allowance this browser has used and
+ * Shows how much of the GivEnergy cloud allowance the account has used and
  * what the current poll interval will cost over a month.
+ *
+ * The numbers come from the app server, so every device shows the same tally.
  */
 export function ApiUsagePanel() {
   const { usage, setBudget, resetUsage } = useApiUsage();
@@ -30,15 +32,20 @@ export function ApiUsagePanel() {
   const [budgetInput, setBudgetInput] = useState<string>(String(usage.budget || DEFAULT_MONTHLY_BUDGET));
   const [confirmReset, setConfirmReset] = useState(false);
 
+  // The tally arrives from the server just after the panel opens.
+  useEffect(() => {
+    setBudgetInput(String(usage.budget));
+  }, [usage.budget]);
+
   const projectedMonthly = estimateMonthlyCalls(refreshInterval);
   const overBudget = projectedMonthly > usage.budget;
   const nearLimit = usage.percentUsed >= 80;
 
-  const handleSaveBudget = () => {
+  const handleSaveBudget = async () => {
     const parsed = Number(budgetInput);
     if (!Number.isFinite(parsed)) return;
-    setBudget(parsed);
     setBudgetInput(String(Math.min(MAX_MONTHLY_BUDGET, Math.max(MIN_MONTHLY_BUDGET, Math.round(parsed)))));
+    await setBudget(parsed);
   };
 
   const handleReset = () => {
@@ -46,7 +53,7 @@ export function ApiUsagePanel() {
       setConfirmReset(true);
       return;
     }
-    resetUsage();
+    void resetUsage();
     setConfirmReset(false);
   };
 
@@ -116,6 +123,9 @@ export function ApiUsagePanel() {
             <p className="text-xs text-muted-foreground">No calls recorded yet.</p>
           )}
         </div>
+        <p className="text-xs text-muted-foreground">
+          Counted on the app server, so a phone, a laptop and this browser all share one tally.
+        </p>
       </div>
 
       <Separator />

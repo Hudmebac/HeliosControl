@@ -1,5 +1,7 @@
 
 import { type NextRequest, NextResponse } from 'next/server';
+import { usageStore } from '@/lib/api-usage-store';
+import { classifyEndpoint } from '@/lib/api-usage-core';
 
 const GIVENERGY_API_TARGET_BASE = 'https://api.givenergy.cloud/v1';
 
@@ -82,6 +84,9 @@ export async function GET(
         'Accept': 'application/json',
       },
     });
+    // Count the call where it actually reaches GivEnergy. The tally lives on
+    // the server, so every device draws from the same monthly allowance.
+    await usageStore.record(classifyEndpoint(slugPath, request.method));
     return await handleGivEnergyResponse(apiResponse, targetUrl);
   } catch (error: any) {
     console.error(`[PROXY GET /${slugPath}] Exception:`, error);
@@ -153,6 +158,7 @@ export async function POST(
       },
       body: requestBody ? JSON.stringify(requestBody) : null,
     });
+    await usageStore.record(classifyEndpoint(slugPath, request.method));
     return await handleGivEnergyResponse(apiResponse, targetUrl);
   } catch (error: any) {
     console.error(`[PROXY POST /${slugPath}] Exception during processing:`, error);
